@@ -1,1 +1,65 @@
 # hindsight
+
+A Claude Code skill that harvests durable learnings from your recent work
+sessions. It mines your transcripts for decisions and the reasoning behind
+them, traps and inefficiencies worth avoiding next time, tasks you punted,
+references you had to hunt down, and patterns worth turning into conventions.
+It also flags gaps where a new skill would help, deterministic steps that
+could become a script, and skills that fought you when invoked. The result is
+a dated report plus a curated prepend to your project's `MEMORY.md`, so what
+you learned this session is still there next session.
+
+## Install
+
+Install with [`skills`](https://www.npmjs.com/package/skills):
+
+```bash
+npx skills add imosquera/hindsight
+```
+
+This installs the skill at the project level by default. Add `-g` to install
+it globally instead, so it's available in every project:
+
+```bash
+npx skills add imosquera/hindsight -g
+```
+
+Restart Claude Code (or start a new session) so it picks up the skill. Then
+trigger it from within a Claude Code session with `/hindsight`, or by saying
+things like "what did we learn", "session debrief", or "what should I
+remember from this."
+
+## How it works
+
+hindsight is a **scan, not a live hook** — it re-reads transcripts under
+`~/.claude/projects/` on demand rather than instrumenting every session. That
+keeps normal sessions at zero overhead, and lets it look across many sessions
+at once so it can tell a one-off from an actual pattern.
+
+It's split into a deterministic half and a judgment half:
+
+- **`hindsight.py`** handles everything that must be reliable and repeatable:
+  finding new transcripts, scoping them to the current repo (plus its
+  `<repo>.worktrees/*` dirs), filtering out subagent noise
+  (`*/subagents/*.jsonl`), capping the lookback window (3 days, even on first
+  run), rolling the watermark (`state.json`) that tracks what's already been
+  scanned, and pruning `MEMORY.md` once it crosses a ~6 KB byte cap.
+- **The model** does the part that isn't mechanical: reading the transcripts
+  and deciding what's actually durable and project-specific, sorted into
+  Decisions, Learnings/Inefficiencies, Open Tasks, References, and
+  Patterns/Anti-patterns — plus meta-findings about your skill setup itself
+  (Potential Skills, Script Extractions, Skill Improvements, Parallelization
+  Opportunities).
+
+Every run writes a dated `reports/report-<date>.md` — the full, append-only
+historical record. Durable, deduped learnings are also prepended to your
+project's `MEMORY.md` inside a fenced `<!-- hindsight:start -->` /
+`<!-- hindsight:end -->` region, so they're loaded into context automatically
+in future sessions; the curated links below that region are left untouched.
+Dedup runs against both `MEMORY.md` and `MEMORY.archive.md` (where pruned
+entries land) so nothing gets re-added after it's aged out.
+
+hindsight is intentionally **read-only with respect to other skills**: it
+recommends changes (which skill, what to fix, why) but never edits them —
+that's a job for `skill-creator`. It only ever writes its own report and
+memory files.
