@@ -1,11 +1,15 @@
 ---
 name: hindsight
 description: >-
-  Extracts durable learnings from recent work sessions and writes them to a
-  dated report and MEMORY.md. Mines transcripts for decisions, traps, open tasks,
-  references, and patterns. Trigger with "hindsight", "what did we learn",
-  "session debrief", or "what should I remember". Read-only; recommends skill
-  changes but doesn't edit. Use skill-creator to implement recommendations.
+  Harvests the durable learnings from your recent work sessions and writes them
+  where you will see them again, mining the transcripts for decisions and their
+  reasons, traps and inefficiencies, open tasks, references, and patterns worth
+  turning into conventions, then producing a dated report and prepending the
+  project-specific keepers to MEMORY.md. Use it whenever you say "hindsight",
+  "what did we learn", "session debrief", or "what should I remember from this",
+  or at the end of a substantial session, and it will also auto-file GitHub
+  issues in the current repo for the actionable findings while staying read-only
+  against your skills.
 ---
 
 # hindsight
@@ -28,14 +32,14 @@ the two jobs separate.
 
 ## The pieces
 
-- **Report** — a `reports/report-<date>.md` file beside the project's MEMORY.md,
-  the full write-up and the complete historical record (append-only; never
-  deduped). Get the exact path (and auto-create the dir) from `hindsight.py
-  report-path <date>`. **Every run writes one**, to that canonical filename with
-  no suffix — see Run-it step 3.
-  The report is the only output for the actionable findings (Skill Improvements,
-  Potential Skills, Script Extractions, Parallelization Opportunities); hindsight
-  surfaces them for you to act on but does not file issues.
+- **Report** — `~/Code/agent-os/entries/report-<date>.md`, the full write-up and
+  the complete historical record (append-only; never deduped). Get the exact path
+  (and auto-create the dir) from `hindsight.py report-path <date>`. **Every run
+  writes one**, to that canonical filename with no suffix — see Run-it step 3.
+- **GitHub issues** — actionable findings (Skill Improvements, Potential Skills,
+  Script Extractions) are auto-filed as issues in the **current repo**, labeled
+  `hindsight`, and the returned issue number/URL is stamped back into the report
+  entry. Dedup is by exact title, so re-runs never double-file.
 - **MEMORY.md** — the project memory index (the one in your context). Durable
   learnings get **prepended** inside a fenced region marked
   `<!-- hindsight:start -->` … `<!-- hindsight:end -->`. Only that region is
@@ -45,8 +49,11 @@ the two jobs separate.
 - **Watermark** — `state.json` holds `last_scan` so each run only reads
   transcripts newer than the last scan, hard-capped to the last 3 days.
 - **`hindsight.py`** — the deterministic parts: which transcripts are new
-  (scoped, filtered, time-bounded), rolling the watermark, and pruning MEMORY.md.
-  All judgment stays with the model.
+  (scoped, filtered, time-bounded), rolling the watermark, the candidate ledger,
+  and pruning MEMORY.md. All judgment stays with the model.
+- **`reference-speckit.md`** — how spec-kit presets/extensions/templates/commands
+  compose, so speckit findings (routed to `speckit-squads`) name the layer that
+  actually owns the behavior instead of a generated copy.
 
 ## Scope of the scan (handled by the script)
 
@@ -68,8 +75,7 @@ Read the new transcripts and pull **only what's actually relevant** into these
 categories. Omit a category entirely if it's empty — never pad.
 
 - **Decisions** — a choice made and *why* (the why is the durable part). "Chose
-  the streaming parser over loading the whole file because transcripts can exceed
-  memory."
+  launchd over cron because cloud sandboxes can't read local transcripts."
 - **Learnings / Inefficiencies** — a trap, a gotcha, a repeated slow path, a
   thing that surprised you. This is the heart of it.
 - **Open Tasks** — things explicitly punted or left unfinished, with enough
@@ -79,9 +85,10 @@ categories. Omit a category entirely if it's empty — never pad.
 - **Patterns & Anti-patterns** — a recurring good/bad shape across the session
   that's worth promoting to a convention or a rule (state the convention).
 - **Potential Skills** — a repeated manual workflow that no skill covers →
-  recommend a new skill (proposed name + one-line job). Note in the report how
-  consistently it recurs (e.g. "seen in 2 sessions over 6 days") so a one-off
-  is distinguishable from an entrenched pattern worth building.
+  recommend a new skill (proposed name + one-line job). Filing an issue for one
+  is **recurrence-gated**: it must show up consistently across sessions and weeks
+  before it earns a tracker entry (see **The recurrence gate**). A single
+  occurrence is a report note, not an issue.
 - **Script Extractions** — a *deterministic* stretch the model is doing by hand
   inside an existing skill or workflow, that a script could do faster and more
   reliably. This is the same move that produced `hindsight.py`: the mechanical
@@ -96,8 +103,9 @@ categories. Omit a category entirely if it's empty — never pad.
   operator. Where it fought, recommend a concrete fix to *that* skill. This is
   distinct from **Potential Skills** (a NEW skill for an uncovered workflow) and
   **Script Extractions** (a deterministic step → script): here the skill exists
-  and ran, and could run better. Like Potential Skills, note how consistently the
-  friction recurs so a single rough run reads differently from a repeated one. See
+  and ran, and could run better. Like Potential Skills, filing an issue is
+  **recurrence-gated** — the same friction must recur across sessions and weeks
+  before it's worth a tracker entry; a single rough run stays a report note. See
   **"Scanning invoked skills"** below for how to find them and frame each
   recommendation.
 - **Parallelization Opportunities** — a *kind of Skill Improvement* focused on
@@ -112,9 +120,10 @@ categories. Omit a category entirely if it's empty — never pad.
   on, and the expected win (wall-clock saved, more units covered per run). Only
   flag it when the units are genuinely independent (order-free, no shared mutable
   state); a step whose output feeds the next is NOT parallelizable. Compare
-  against skills that already do this well (a coordinator that dispatches one
-  agent per aspect) so the recommendation matches a proven shape. Report it like a
-  Skill Improvement, with the same actionable framing.
+  against skills that already do this well (e.g. `speckit-review-review` dispatches
+  one review agent per aspect) so the recommendation matches a proven shape. This
+  is filed like a Skill Improvement (same actionable framing, same
+  **recurrence-gated** issue rule — use a `parallelize:<skill>` candidate key).
 
 ## Scanning invoked skills
 
@@ -131,17 +140,6 @@ invoked skills, then judge each against the friction you observed.
    you improvised, a gate that *should* have fired but didn't, or output that
    contradicted the skill's stated contract. A skill that ran clean earns no
    entry — do not manufacture improvements.
-   - **Non-zero tool exits are the strongest signal.** When a skill drives a tool
-     call (a `Bash` command, a script, an MCP tool) that returns a **non-zero exit
-     code**, that broke where the skill was steering. Scan for these directly: a
-     command that exited non-zero and was then retried with a different flag,
-     path, or quoting; a missing dependency or unset env var the skill assumed;
-     an interactive prompt or auth failure the skill didn't guard. For each,
-     recommend the concrete fix that makes the breakage **avoidable next time** —
-     the skill preflighting the dependency, pinning the exact working invocation,
-     adding the flag that worked, or gating the step behind a check — so the same
-     command doesn't fail on the next run. Quote the failing command and its exit
-     code / error line as the evidence.
 3. **Verify before recommending.** Prefer to open the skill's `SKILL.md` (or its
    preset/composed command file) and confirm the gap is real in the current text
    — not already handled, not a stale-composition artifact. Quote the offending
@@ -159,7 +157,9 @@ Skill Improvement is a **skill-creator** job; hindsight only names the target,
 the change, and the payoff. (Editing hindsight's *own* files is fine.) When an
 improvement points at a preset/composed command rather than a hand-authored
 skill, say so — the fix belongs in the preset source or the composition step,
-not a copy that gets regenerated.
+not a copy that gets regenerated. For speckit specifically, use
+[`reference-speckit.md`](reference-speckit.md) to name the exact layer (preset
+`provides`/strategy, `.specify/` script, or extension manifest).
 
 ## Be specific
 
@@ -192,6 +192,97 @@ skill/workflow, the precise step, the proposed script signature, and the payoff
 (what's saved per run). Extraction is a **skill-creator** job — hindsight only
 names the candidate; it never writes the script itself.
 
+## Filing issues
+
+Three categories are actionable enough to belong in an issue tracker, so
+hindsight auto-files them as GitHub issues: **Skill Improvements**, **Potential
+Skills**, and **Script Extractions**. The other categories (Decisions,
+Learnings, Open Tasks, References, Patterns) stay in the report/MEMORY.md — they
+are memory, not tracked work.
+
+- **What to file, and when** — two tiers:
+  - **Immediate — Script Extractions.** One concrete deterministic step in
+    existing code; file right away (skip a `low`-confidence one not worth an entry).
+  - **Recurrence-gated — Potential Skills, Skill Improvements, AND
+    Parallelization Opportunities.** Suggesting a new skill, a change to an
+    existing one, or a serial→parallel restructuring is cheap to over-do and
+    annoying to get wrong, so these must be seen *consistently over time* before
+    they earn an issue. Every run, record the sighting with `hindsight.py
+    candidate` (below);
+    only file when it reports `ready`. Do not file a one-off suggestion, however
+    tempting — a single friction event is a report/MEMORY note, not an issue yet.
+  Never file the memory-only categories (Decisions, Learnings, Open Tasks,
+  References, Patterns).
+- **Where** — the **current repo** (resolved from its git remote), with one
+  standing exception:
+  - **Anything speckit → `imosquera/speckit-squads`.** Any finding about the
+    speckit workflow suite (the `speckit-*` skills/commands, the `spec-minimal` /
+    `constitution-audit` presets, `.specify/` scripts, or the constitution) is
+    filed there via `--repo imosquera/speckit-squads`, no matter which project
+    was being scanned — that's where speckit itself is developed. **Before writing
+    the recommendation, read [`reference-speckit.md`](reference-speckit.md)** — it
+    maps the preset/extension/template/command architecture so the fix targets the
+    right layer (a command under `.claude/commands/` or a `.composed/` file is
+    *generated*; the real fix is the preset source and its composition strategy,
+    or the extension manifest — not the regenerated copy).
+  - Otherwise the current repo. In the nightly cross-project run each repo is
+    handled in its own working dir, so non-speckit issues land in the right
+    tracker. Pass `--repo owner/name` for any other finding that plainly belongs
+    elsewhere.
+- **How** — write the body to a file (or pipe on stdin) and call:
+
+  ```
+  hindsight.py gh-issue --title "<finding title>" --body-file <path>
+  ```
+
+  The script prefixes the title with `[hindsight] `, ensures the `hindsight`
+  label exists, **dedups by exact title** (a re-run of the same finding returns
+  the existing issue, `"existing": true`, and files nothing new), then prints
+  JSON: `{"number", "url", "existing", "repo"}`. It **fails soft** — if `gh` is
+  missing/unauthed or there's no remote, it prints `{"error": ...}` and the scan
+  continues rather than aborting.
+- **Auto-create always** — file on every run, including unattended nightly runs.
+  No confirmation step. Dedup is what keeps repeated runs safe.
+- **Stamp the ID back** — take the returned `number`/`url` and add an
+  `Issue:` line to that finding's entry in the report (see Entry format), so the
+  report and the tracker stay cross-linked.
+
+Give each issue body enough to act on: the observation with a quote or turn
+count, the concrete change, and the payoff — the same substance the report entry
+carries.
+
+### The recurrence gate (Potential Skills + Skill Improvements + Parallelization)
+
+A persistent ledger in `state.json` tracks each suggestion across runs so a
+pattern must prove itself before it becomes an issue. It composes with the
+3-day scan window: each nightly run records one more sighting, and promotion
+happens weeks later once the pattern has held up.
+
+Every run, for each Potential Skill, Skill Improvement, or Parallelization
+Opportunity finding:
+
+```
+hindsight.py candidate --key <slug> --session <session-id> [--session <id> ...]
+```
+
+- **Key** — a stable slug you reuse for the same idea every run, namespaced by
+  kind so they never collide: `skill:<name>` for a proposed skill,
+  `improve:<skill>` for an improvement, `parallelize:<skill>` for a
+  serial→parallel restructuring (e.g. `skill:domain-availability`,
+  `improve:ads-audit`, `parallelize:ads-audit`). Pass the transcript session
+  id(s) the pattern appeared in this run; the ledger counts **distinct
+  sessions**, so re-scanning the same session doesn't inflate it.
+- **Read `ready`** from the printed JSON (`{sessions, span_days, ready, ...}`).
+  It's true only after **≥ 3 distinct sessions** and **≥ 3 days** since first
+  noticed. If `ready` is false, leave it in the report/MEMORY with its current
+  count ("seen in 2 sessions over 6 days") and file nothing.
+- **When `ready` is true**, file the issue (with the speckit routing rule above),
+  then call `hindsight.py candidate --key <slug> --filed` so it isn't re-filed on
+  later runs. Span is measured from when hindsight first noticed it, so nothing
+  is ever ready on its first sighting — that's the point.
+
+Candidates that stop recurring age out of the ledger automatically.
+
 ## Do not add
 
 - Observations already captured in the target file (read it first).
@@ -218,7 +309,12 @@ Both the report entries and the MEMORY.md prepends use this shape:
 - Observation: [what you noticed]
 - Action: [what to do or avoid going forward]
 - Confidence: [high / medium / low]
+- Issue: [#123 or the issue URL — only for filed findings]
 ```
+
+The `Issue:` line appears only on the three actionable categories that get
+filed (Skill Improvements, Potential Skills, Script Extractions), carrying the
+number/URL returned by `gh-issue`. Memory-only entries omit it.
 
 `Confidence` reflects how sure you are the learning generalizes — a one-off you
 suspect matters is `low`; a pattern seen three times is `high`.
@@ -230,10 +326,11 @@ suspect matters is `low`; a pattern seen three times is `high`.
 2. Read them; extract per the categories above, applying "Be specific" and
    "Do not add." Prefer evidence you can quote.
 3. **Always write the report — this step is never skipped.** Write it to the
-   **exact** path from `hindsight.py report-path <date>` (a `reports/` dir beside
-   the project's MEMORY.md; the command creates the dir), one section per non-empty
-   category, entries in the format above. Non-negotiable rules:
-   - **Every run produces a report entry.** Even when a report already exists
+   **exact** path from `hindsight.py report-path <date>`
+   (`~/Code/agent-os/entries/report-<date>.md`; the command creates the dir),
+   one section per non-empty category, entries in the format above. Non-negotiable
+   rules:
+   - **Every run produces an agent-os entry.** Even when a report already exists
      nearby (a prior in-session run, the `skill-learnings/` dir, etc.) or every
      category is empty, still write it. An empty-but-dated report is the proof the
      scan ran and what it covered — do not defer to an existing file instead.
@@ -244,7 +341,18 @@ suspect matters is `low`; a pattern seen three times is `high`.
    - **If that file already exists, append** a new dated, labeled section to it
      (e.g. `## Run <time> — <scope>`) rather than overwriting or forking a new
      file — so multiple runs on the same day accumulate in one place.
-4. **Prepend** the durable, project-specific learnings to the top of the
+4. **File issues** per the two tiers in **Filing issues**:
+   - **Script Extractions** file immediately.
+   - **Potential Skills** and **Skill Improvements** first record a sighting with
+     `hindsight.py candidate --key <slug> --session <id>` and file **only if** it
+     reports `ready` (≥3 sessions, ≥3 days); then mark it `--filed`. Otherwise
+     leave it in the report with its running count.
+   To file, write the body to a file and call `hindsight.py gh-issue --title "…"
+   --body-file …` — adding `--repo imosquera/speckit-squads` for any speckit
+   finding. Take the returned `number`/`url` and add the `Issue:` line to that
+   entry in the report. Dedup makes re-runs safe; if the call returns
+   `{"error": …}` (no `gh`, no remote), note it in the report and carry on.
+5. **Prepend** the durable, project-specific learnings to the top of the
    canonical MEMORY.md — get its path from `hindsight.py memory-path`, which
    resolves the **main** repo's memory even when cwd is a linked worktree (a
    worktree has its own throwaway memory dir; writing there fragments
@@ -266,15 +374,39 @@ suspect matters is `low`; a pattern seen three times is `high`.
    format, create it in that same memory dir and add the one-line index pointer
    instead.) When prepending, insert **directly after `<!-- hindsight:start -->`**
    so newest stays on top and the fenced region stays intact.
-5. `hindsight.py prune` — archive the oldest fenced entries to
+6. `hindsight.py prune` — archive the oldest fenced entries to
    `MEMORY.archive.md` if MEMORY.md has grown past the byte cap (~6 KB). Safe to
    run every time; it's a no-op when under budget.
-6. `hindsight.py commit-scan` — roll the watermark, **only after** a successful
+7. `hindsight.py commit-scan` — roll the watermark, **only after** a successful
    write, so a failure re-reads rather than skips.
-7. Report to the user: the report path, a count per category, and surface the
+8. Report to the user: the report path, a count per category, and surface the
    **Patterns & Anti-patterns**, **Potential Skills**, **Script Extractions**,
    **Skill Improvements**, and **Parallelization Opportunities** sections inline
    so they can decide what to promote to a convention, build, or hand to
    **skill-creator** to apply. For Skill Improvements and Parallelization
    Opportunities, lead with the highest-confidence fix and name which
-   skill owns it.
+   skill/preset owns it.
+
+## Scheduling
+
+The autonomous cadence is a local launchd job (it must run locally to read
+`~/.claude/projects/`; cloud routines can't). The default is **nightly across
+all projects**: enough runs that a pattern separates from a one-off, and no
+project drifts more than a day without a scan.
+
+**Nightly cross-project run.** hindsight stays per-project scoped so learnings
+never bleed between repos — the nightly job just runs that scoped flow once per
+project. `hindsight.py list-projects` prints every git-repo root with transcript
+activity in the window (recovered from each transcript's `cwd`, so the lossy
+`~/.claude/projects` encoding isn't a problem). The driver iterates those roots,
+and **for each** cds into the root and runs the full flow (steps 1–7 in **Run
+it**): scan → report → file issues into *that* repo → prepend memory → prune →
+commit. Because each repo is handled in its own working dir, every issue lands in
+the correct tracker and each MEMORY.md stays scoped.
+
+The per-project prompt is roughly: "Run hindsight over this repo's transcripts
+since the last scan; write the report and prepend durable learnings to
+MEMORY.md; auto-file GitHub issues for Skill Improvements, Potential Skills,
+Script Extractions, and Parallelization Opportunities, stamping the issue IDs
+back into the report; then summarize patterns and the filed issues." The nightly
+wrapper runs that prompt once per root from `list-projects`.
