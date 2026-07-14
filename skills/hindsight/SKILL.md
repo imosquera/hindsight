@@ -51,7 +51,7 @@ the two jobs separate.
 - **`hindsight.py`** — the deterministic parts: which transcripts are new
   (scoped, filtered, time-bounded), rolling the watermark, the candidate ledger,
   and pruning MEMORY.md. All judgment stays with the model.
-- **`reference-speckit.md`** — how spec-kit presets/extensions/templates/commands
+- **`reference/speckit.md`** — how spec-kit presets/extensions/templates/commands
   compose, so speckit findings (routed to `speckit-squads`) name the layer that
   actually owns the behavior instead of a generated copy.
 
@@ -158,7 +158,7 @@ the change, and the payoff. (Editing hindsight's *own* files is fine.) When an
 improvement points at a preset/composed command rather than a hand-authored
 skill, say so — the fix belongs in the preset source or the composition step,
 not a copy that gets regenerated. For speckit specifically, use
-[`reference-speckit.md`](reference-speckit.md) to name the exact layer (preset
+[`reference/speckit.md`](reference/speckit.md) to name the exact layer (preset
 `provides`/strategy, `.specify/` script, or extension manifest).
 
 ## Be specific
@@ -220,7 +220,7 @@ are memory, not tracked work.
     `constitution-audit` presets, `.specify/` scripts, or the constitution) is
     filed there via `--repo imosquera/speckit-squads`, no matter which project
     was being scanned — that's where speckit itself is developed. **Before writing
-    the recommendation, read [`reference-speckit.md`](reference-speckit.md)** — it
+    the recommendation, read [`reference/speckit.md`](reference/speckit.md)** — it
     maps the preset/extension/template/command architecture so the fix targets the
     right layer (a command under `.claude/commands/` or a `.composed/` file is
     *generated*; the real fix is the preset source and its composition strategy,

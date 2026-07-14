@@ -39,6 +39,11 @@ def _repo_root():
         common = Path.cwd() / common              # ".git" -> <cwd>/.git
     return common.resolve().parent
 
+def _watermark_key():
+    """Namespace the scan watermark by repo root, so the nightly cross-project
+    run keeps an independent last-scanned timestamp per repo."""
+    return str(_repo_root())
+
 def _encode(path):
     # Claude Code encodes a project dir by replacing "/" and "." with "-".
     return str(path).replace("/", "-").replace(".", "-")
@@ -64,7 +69,13 @@ def cmd_new_transcripts(days=None):
         return
     days = int(days or DEFAULT_FIRST_RUN_DAYS)
     floor = int(time.time()) - days * 86400            # HARD cap: never look back > `days`
-    since = max(_state().get("last_scan", 0), floor)   # ...but also skip already-scanned sessions
+    st = _state()
+    # Per-repo watermark: the nightly cross-project run scans several repos in
+    # sequence, so a single shared watermark would let the first repo's fresh
+    # commit-scan mask older transcripts in every repo scanned after it. Fall
+    # back to the legacy global `last_scan` for state files written before this.
+    prev = st.get("scans", {}).get(_watermark_key(), st.get("last_scan", 0))
+    since = max(prev, floor)                            # ...but also skip already-scanned sessions
     # Local datetime string, not "@epoch": BSD find (what launchd's minimal env
     # gets via /usr/bin/find) rejects @epoch; a date string works on BSD and GNU.
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))
@@ -160,10 +171,12 @@ def cmd_memory_titles(mem=None):
                 seen.add(t); print(t)
 
 def cmd_commit_scan():
-    """Roll the watermark to now — only after a successful scan, so a crash
-    mid-scan re-reads rather than silently skipping sessions."""
+    """Roll THIS repo's watermark to now — only after a successful scan, so a
+    crash mid-scan re-reads rather than silently skipping sessions. The
+    watermark is namespaced by repo root so a cross-project batch run doesn't
+    let one repo's roll skip transcripts in the repos scanned after it."""
     HOME.mkdir(parents=True, exist_ok=True)
-    st = _state(); st["last_scan"] = int(time.time())
+    st = _state(); st.setdefault("scans", {})[_watermark_key()] = int(time.time())
     STATE.write_text(json.dumps(st, indent=2))
     print(json.dumps(st))
 
@@ -260,7 +273,12 @@ def cmd_gh_issue(argv):
     if subprocess.run(["which", "gh"], capture_output=True).returncode != 0:
         print(json.dumps({"error": "gh not installed", "title": title})); return
     # Resolve the target repo up front so a missing remote is a clean skip.
-    rc, slug, _ = _gh(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], repo)
+    # `gh repo view` takes the repo as a positional arg, not -R (unlike issue
+    # create/list/view), so route it positionally instead of via _gh's -R.
+    view = ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]
+    if repo:
+        view.insert(2, repo)
+    rc, slug, _ = _gh(view)
     if rc != 0:
         print(json.dumps({"error": "no gh repo (unauthed or no remote)", "title": title})); return
 
@@ -334,10 +352,11 @@ def selfcheck():
     HOME = Path(d); STATE = HOME / "state.json"
     cmd_new_transcripts(days=1)          # must not error
     cmd_commit_scan()
-    t1 = _state().get("last_scan")
+    wk = _watermark_key()
+    t1 = _state().get("scans", {}).get(wk)
     assert t1, "watermark not set"
     cmd_commit_scan()
-    assert _state()["last_scan"] >= t1, "watermark went backwards"
+    assert _state()["scans"][wk] >= t1, "watermark went backwards"
     # prune: archive oldest, keep newest + curated pointers untouched
     mem = Path(d) / "MEMORY.md"
     entries = "\n\n".join(f"**2026-07-0{i} — T{i}**\n- Observation: obs {i}\n- Action: act {i}\n- Confidence: low"
