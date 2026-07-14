@@ -12,10 +12,16 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("HINDSIGHT_HOME", Path.home() / ".claude" / "skill-learnings"))
 STATE = HOME / "state.json"
-# Reports live next to the project's MEMORY.md (in a `reports/` subdir), so the
-# full history stays scoped to the same project as the memory it feeds; state
-# and archive stay under HOME. Override the dir with HINDSIGHT_REPORT_DIR.
+# Reports live in the agent-os entries dir; state/archive stay under HOME.
+REPORT_DIR = Path(os.environ.get("HINDSIGHT_REPORT_DIR", Path.home() / "Code" / "agent-os" / "entries"))
 DEFAULT_FIRST_RUN_DAYS = 3  # first run has no watermark; don't drown in months of history
+# Suggesting a new skill OR a skill change is cheap to over-do and annoying to
+# get wrong, so both Potential Skills and Skill Improvements must recur across
+# many sessions AND persist over several days before earning an issue. Only Script
+# Extractions (one concrete deterministic step) skip this gate.
+MIN_CANDIDATE_SESSIONS = 3   # distinct sessions the pattern showed up in
+MIN_CANDIDATE_SPAN_DAYS = 3  # elapsed time since hindsight first noticed it
+CANDIDATE_STALE_DAYS = 45    # drop unfiled candidates that stop recurring
 MARK_START, MARK_END = "<!-- hindsight:start -->", "<!-- hindsight:end -->"
 CAP_BYTES = 6144            # MEMORY.md loads every session; keep it ~1.5k tokens
 
@@ -32,6 +38,11 @@ def _repo_root():
     if not common.is_absolute():
         common = Path.cwd() / common              # ".git" -> <cwd>/.git
     return common.resolve().parent
+
+def _watermark_key():
+    """Namespace the scan watermark by repo root, so the nightly cross-project
+    run keeps an independent last-scanned timestamp per repo."""
+    return str(_repo_root())
 
 def _encode(path):
     # Claude Code encodes a project dir by replacing "/" and "." with "-".
@@ -58,7 +69,13 @@ def cmd_new_transcripts(days=None):
         return
     days = int(days or DEFAULT_FIRST_RUN_DAYS)
     floor = int(time.time()) - days * 86400            # HARD cap: never look back > `days`
-    since = max(_state().get("last_scan", 0), floor)   # ...but also skip already-scanned sessions
+    st = _state()
+    # Per-repo watermark: the nightly cross-project run scans several repos in
+    # sequence, so a single shared watermark would let the first repo's fresh
+    # commit-scan mask older transcripts in every repo scanned after it. Fall
+    # back to the legacy global `last_scan` for state files written before this.
+    prev = st.get("scans", {}).get(_watermark_key(), st.get("last_scan", 0))
+    since = max(prev, floor)                            # ...but also skip already-scanned sessions
     # Local datetime string, not "@epoch": BSD find (what launchd's minimal env
     # gets via /usr/bin/find) rejects @epoch; a date string works on BSD and GNU.
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))
@@ -71,20 +88,62 @@ def cmd_memory_path():
     memory dir is throwaway; writing there fragments learnings)."""
     print(_memory_path())
 
-def _report_dir():
-    """Reports live in a `reports/` dir beside the project's MEMORY.md, so the
-    history is scoped to the same project as the memory it feeds. Override with
-    HINDSIGHT_REPORT_DIR."""
-    env = os.environ.get("HINDSIGHT_REPORT_DIR")
-    return Path(env) if env else _memory_path().parent / "reports"
+def cmd_candidate(argv):
+    """Longevity gate for the two *suggestion* categories — **Potential Skills**
+    (propose a NEW skill) and **Skill Improvements** (change an existing skill).
+    Both are cheap to over-suggest and annoying to get wrong, so neither earns a
+    GitHub issue until the pattern has recurred across MIN_CANDIDATE_SESSIONS
+    distinct sessions AND persisted MIN_CANDIDATE_SPAN_DAYS. (Script Extractions
+    point at one concrete deterministic step and skip this gate.)
+
+    Usage:
+      candidate --key <slug> [--session <id>]...   record sighting(s)
+      candidate --key <slug> --filed               mark it filed (stop prompting)
+
+    `--key` is a stable slug the model picks — namespace it by kind so the two
+    categories never collide: `skill:<name>` for a proposed skill,
+    `improve:<skill>` for an improvement (e.g. `skill:domain-availability`,
+    `improve:ads-audit`). The same idea must reuse the same key across runs for
+    counts to accrue. Prints JSON with {sessions, span_days, ready, filed}. Only
+    file the issue when `ready` is true. Span is measured from first-noticed, so a
+    brand-new candidate is never ready on its first run (conservative by design).
+    Unfiled candidates that go quiet for CANDIDATE_STALE_DAYS are dropped."""
+    key = None; sessions = []; filed = False
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--key": key = argv[i + 1]; i += 2
+        elif argv[i] == "--session": sessions.append(argv[i + 1]); i += 2
+        elif argv[i] == "--filed": filed = True; i += 1
+        else: sys.exit(f"candidate: unknown arg {argv[i]}")
+    if not key:
+        sys.exit("candidate: --key is required")
+    HOME.mkdir(parents=True, exist_ok=True)
+    st = _state(); cands = st.setdefault("skill_candidates", {})
+    now = int(time.time())
+    for k in list(cands):                       # forget candidates that fizzled out
+        if not cands[k].get("filed") and now - cands[k].get("last_seen", now) > CANDIDATE_STALE_DAYS * 86400:
+            del cands[k]
+    c = cands.setdefault(key, {"first_seen": now, "last_seen": now, "sessions": [], "filed": False})
+    if filed:
+        c["filed"] = True
+    else:
+        for s in sessions:
+            if s not in c["sessions"]:
+                c["sessions"].append(s)
+        c["last_seen"] = now
+    n = len(c["sessions"]); span = (now - c["first_seen"]) // 86400
+    ready = (not c["filed"]) and n >= MIN_CANDIDATE_SESSIONS and span >= MIN_CANDIDATE_SPAN_DAYS
+    STATE.write_text(json.dumps(st, indent=2))
+    print(json.dumps({"key": key, "sessions": n, "span_days": span, "filed": c["filed"],
+                      "ready": ready, "needs": {"sessions": MIN_CANDIDATE_SESSIONS,
+                                                "span_days": MIN_CANDIDATE_SPAN_DAYS}}))
 
 def cmd_report_path(date=None):
-    """Where today's report goes: <report-dir>/report-<date>.md. Ensures the dir
+    """Where today's report goes: <REPORT_DIR>/report-<date>.md. Ensures the dir
     exists so the model can just Write to the printed path. Pass a date string to
     override (else caller stamps the date)."""
-    d = _report_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    print(d / f"report-{date}.md" if date else d)
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    print(REPORT_DIR / f"report-{date}.md" if date else REPORT_DIR)
 
 def _entry_titles(path):
     """Entry title lines (the `**...**` headers) in a MEMORY-style file, with the
@@ -112,10 +171,12 @@ def cmd_memory_titles(mem=None):
                 seen.add(t); print(t)
 
 def cmd_commit_scan():
-    """Roll the watermark to now — only after a successful scan, so a crash
-    mid-scan re-reads rather than silently skipping sessions."""
+    """Roll THIS repo's watermark to now — only after a successful scan, so a
+    crash mid-scan re-reads rather than silently skipping sessions. The
+    watermark is namespaced by repo root so a cross-project batch run doesn't
+    let one repo's roll skip transcripts in the repos scanned after it."""
     HOME.mkdir(parents=True, exist_ok=True)
-    st = _state(); st["last_scan"] = int(time.time())
+    st = _state(); st.setdefault("scans", {})[_watermark_key()] = int(time.time())
     STATE.write_text(json.dumps(st, indent=2))
     print(json.dumps(st))
 
@@ -161,6 +222,129 @@ def cmd_prune(cap=None, mem=None):
     print(json.dumps({"archived": len(archived), "kept": len(blocks),
                       "bytes": len(_rebuild(head, blocks, tail).encode()), "cap": cap}))
 
+ISSUE_LABEL = "hindsight"          # every filed issue carries this, so re-runs can find dups
+ISSUE_PREFIX = "[hindsight] "      # title prefix: human-scannable + a coarse dedup key
+
+def _gh(args, repo=None):
+    """Run gh, returning (rc, stdout, stderr). `repo` adds -R owner/name so the
+    call targets a chosen repo instead of cwd's remote."""
+    cmd = ["gh", *args] + (["-R", repo] if repo else [])
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+def _issue_title(raw):
+    """Normalize a finding title into an idempotency-stable issue title: prefix
+    once, collapse whitespace. Same finding -> same title -> dedup hit."""
+    raw = " ".join(raw.split())
+    return raw if raw.startswith(ISSUE_PREFIX) else ISSUE_PREFIX + raw
+
+def _existing_issue(title, repo=None):
+    """Return an existing issue number with this exact title (open or closed), or
+    None. gh search is fuzzy, so filter to an exact title match in Python."""
+    rc, out, _ = _gh(["issue", "list", "--state", "all", "--limit", "100",
+                      "--search", f'{title} in:title', "--json", "number,title"], repo)
+    if rc != 0 or not out:
+        return None
+    for it in json.loads(out):
+        if it.get("title") == title:
+            return it["number"]
+    return None
+
+def cmd_gh_issue(argv):
+    """Create (or reuse) a GitHub issue for a hindsight finding. Deterministic
+    given title+body+repo: dedups by exact title so re-runs never double-file.
+    Body comes from --body-file (path, or '-' for stdin). Prints JSON with the
+    issue number and url so the model can stamp it back into the report.
+
+    Fails soft: if gh is missing/unauthed or there's no remote, prints
+    {"error": ...} with rc=0-ish semantics so an unattended run logs and moves on
+    rather than aborting the whole scan."""
+    title = repo = body_file = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--title": title = argv[i + 1]; i += 2
+        elif argv[i] == "--body-file": body_file = argv[i + 1]; i += 2
+        elif argv[i] == "--repo": repo = argv[i + 1]; i += 2
+        else: sys.exit(f"gh-issue: unknown arg {argv[i]}")
+    if not title:
+        sys.exit("gh-issue: --title is required")
+    body = sys.stdin.read() if (body_file in (None, "-")) else Path(body_file).read_text()
+
+    if subprocess.run(["which", "gh"], capture_output=True).returncode != 0:
+        print(json.dumps({"error": "gh not installed", "title": title})); return
+    # Resolve the target repo up front so a missing remote is a clean skip.
+    # `gh repo view` takes the repo as a positional arg, not -R (unlike issue
+    # create/list/view), so route it positionally instead of via _gh's -R.
+    view = ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]
+    if repo:
+        view.insert(2, repo)
+    rc, slug, _ = _gh(view)
+    if rc != 0:
+        print(json.dumps({"error": "no gh repo (unauthed or no remote)", "title": title})); return
+
+    title = _issue_title(title)
+    existing = _existing_issue(title, repo)
+    if existing:
+        rc, url, _ = _gh(["issue", "view", str(existing), "--json", "url", "-q", ".url"], repo)
+        print(json.dumps({"number": existing, "url": url, "existing": True, "repo": slug})); return
+
+    # Best-effort: ensure the label exists so --label doesn't fail the create.
+    _gh(["label", "create", ISSUE_LABEL, "--force", "--color", "5319e7",
+         "--description", "Filed by the hindsight skill"], repo)
+    base = ["issue", "create", "--title", title, "--body", body]
+    rc, out, err = _gh(base + ["--label", ISSUE_LABEL], repo)
+    if rc != 0:                                   # label may be blocked; retry bare
+        rc, out, err = _gh(base, repo)
+    if rc != 0:
+        print(json.dumps({"error": err or "gh issue create failed", "title": title})); return
+    url = out.splitlines()[-1].strip()            # gh prints the new issue URL last
+    num = url.rstrip("/").split("/")[-1]
+    print(json.dumps({"number": int(num) if num.isdigit() else num, "url": url,
+                      "existing": False, "repo": slug}))
+
+def _cwd_of(transcript):
+    """First `cwd` recorded in a transcript — recovers a project's real path from
+    its lossy-encoded ~/.claude/projects dir name."""
+    try:
+        with open(transcript) as f:
+            for line in f:
+                cwd = json.loads(line).get("cwd")
+                if cwd:
+                    return cwd
+    except Exception:
+        pass
+    return None
+
+def cmd_list_projects(days=None):
+    """Distinct git-repo roots with transcript activity in the last `days` (7),
+    across ALL projects under ~/.claude/projects. For the nightly cross-project
+    run: the driver cds into each root and runs the normal per-project flow, so
+    each repo's memory/report/issues stay scoped. One root per line."""
+    proj = Path.home() / ".claude" / "projects"
+    if not proj.exists():
+        return
+    days = int(days or DEFAULT_FIRST_RUN_DAYS)
+    floor = int(time.time()) - days * 86400
+    roots, seen = [], set()
+    for t in proj.glob("*/**/*.jsonl"):
+        if "/subagents/" in str(t) or t.stat().st_mtime < floor:
+            continue
+        cwd = _cwd_of(t)
+        if not cwd or not Path(cwd).exists():
+            continue
+        rc = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"],
+                            capture_output=True, text=True)
+        if rc.returncode != 0:
+            continue
+        common = Path(rc.stdout.strip())
+        if not common.is_absolute():
+            common = Path(cwd) / common
+        root = str(common.resolve().parent)
+        if root not in seen:
+            seen.add(root); roots.append(root)
+    for r in roots:
+        print(r)
+
 def selfcheck():
     import tempfile
     d = tempfile.mkdtemp()
@@ -168,10 +352,11 @@ def selfcheck():
     HOME = Path(d); STATE = HOME / "state.json"
     cmd_new_transcripts(days=1)          # must not error
     cmd_commit_scan()
-    t1 = _state().get("last_scan")
+    wk = _watermark_key()
+    t1 = _state().get("scans", {}).get(wk)
     assert t1, "watermark not set"
     cmd_commit_scan()
-    assert _state()["last_scan"] >= t1, "watermark went backwards"
+    assert _state()["scans"][wk] >= t1, "watermark went backwards"
     # prune: archive oldest, keep newest + curated pointers untouched
     mem = Path(d) / "MEMORY.md"
     entries = "\n\n".join(f"**2026-07-0{i} — T{i}**\n- Observation: obs {i}\n- Action: act {i}\n- Confidence: low"
@@ -185,23 +370,51 @@ def selfcheck():
     assert "**2026-07-05 — T5**" in archive, "oldest (bottom) entry not archived"
     assert "T5" not in out, "archived entry still in MEMORY.md"
     assert len(out.encode()) <= 500, "prune did not shrink file"
+    # issue-title normalization: prefix once, collapse whitespace, idempotent
+    assert _issue_title("Fix  the   thing") == "[hindsight] Fix the thing"
+    assert _issue_title("[hindsight] Fix the thing") == "[hindsight] Fix the thing"
+    assert _issue_title(_issue_title("x")) == "[hindsight] x", "double-prefix"
     # dedup helper: date-stripped, lowercased titles from MEMORY + archive
     titles = _entry_titles(mem)                    # mem still has the kept (top) entries
     assert all(not t[:4].isdigit() for t in titles), "date not stripped from title"
     assert "t1" in titles, "kept entry title not surfaced"
     assert titles == [t.lower() for t in titles], "titles not lowercased"
+    # candidate longevity gate (Potential Skills + Skill Improvements)
+    cmd_candidate(["--key", "demo-skill", "--session", "s1"])
+    assert _state()["skill_candidates"]["demo-skill"]["sessions"] == ["s1"]
+    cmd_candidate(["--key", "demo-skill", "--session", "s1", "--session", "s2"])
+    st = _state(); assert st["skill_candidates"]["demo-skill"]["sessions"] == ["s1", "s2"], "session dedup"
+    # not ready yet: only 2 sessions, span 0
+    st["skill_candidates"]["demo-skill"]["first_seen"] -= (MIN_CANDIDATE_SPAN_DAYS + 1) * 86400
+    STATE.write_text(json.dumps(st))
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        cmd_candidate(["--key", "demo-skill", "--session", "s3"])   # now 3 sessions + aged span
+    assert json.loads(buf.getvalue())["ready"] is True, "candidate should be ready after sessions+span"
+    with contextlib.redirect_stdout(io.StringIO()):
+        cmd_candidate(["--key", "demo-skill", "--filed"])
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        cmd_candidate(["--key", "demo-skill", "--session", "s4"])
+    assert json.loads(buf2.getvalue())["ready"] is False, "filed candidate must not re-ready"
     print("selfcheck ok")
 
 if __name__ == "__main__":
     a = sys.argv[1:]
     if not a:
-        sys.exit("usage: hindsight.py {new-transcripts [days]|"
+        sys.exit("usage: hindsight.py {new-transcripts [days]|list-projects [days]|"
                  "memory-path|memory-titles|report-path [date]|"
+                 "gh-issue --title T [--body-file F|-] [--repo SLUG]|"
+                 "candidate --key SLUG [--session ID]...|[--filed]|"
                  "prune [cap_bytes]|commit-scan|selfcheck}")
     if a[0] == "new-transcripts": cmd_new_transcripts(a[1] if len(a) > 1 else None)
+    elif a[0] == "list-projects": cmd_list_projects(a[1] if len(a) > 1 else None)
     elif a[0] == "memory-path": cmd_memory_path()
     elif a[0] == "memory-titles": cmd_memory_titles()
     elif a[0] == "report-path": cmd_report_path(a[1] if len(a) > 1 else None)
+    elif a[0] == "gh-issue": cmd_gh_issue(a[1:])
+    elif a[0] == "candidate": cmd_candidate(a[1:])
     elif a[0] == "prune": cmd_prune(a[1] if len(a) > 1 else None)
     elif a[0] == "commit-scan": cmd_commit_scan()
     elif a[0] == "selfcheck": selfcheck()
