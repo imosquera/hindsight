@@ -213,6 +213,16 @@ are memory, not tracked work.
     tempting — a single friction event is a report/MEMORY note, not an issue yet.
   Never file the memory-only categories (Decisions, Learnings, Open Tasks,
   References, Patterns).
+- **Already fixed → don't file.** Transcripts lag the repo: the friction a
+  session shows may already be fixed by a later commit, or by work done in that
+  same session. Before filing, verify the finding still holds **at HEAD**:
+  read the file/skill the finding names and confirm the gap is really there, and
+  check what landed since the session with
+  `git log --oneline --since=<session date> -- <path>`. If it's fixed, it's a
+  report note ("fixed in <sha>"), not an issue. Same for a finding whose issue
+  already exists and is **closed** — `gh-issue` dedups across open *and* closed
+  issues and returns the closed one; stamp that number in the report and move
+  on. Never reword a title to get around the dedup hit.
 - **Where** — the **current repo** (resolved from its git remote), with one
   standing exception:
   - **Anything speckit → `imosquera/speckit-squads`.** Any finding about the
@@ -341,7 +351,8 @@ suspect matters is `low`; a pattern seen three times is `high`.
    - **If that file already exists, append** a new dated, labeled section to it
      (e.g. `## Run <time> — <scope>`) rather than overwriting or forking a new
      file — so multiple runs on the same day accumulate in one place.
-4. **File issues** per the two tiers in **Filing issues**:
+4. **File issues** per the two tiers in **Filing issues**, after checking each
+   candidate finding still holds at HEAD (**Already fixed → don't file**):
    - **Script Extractions** file immediately.
    - **Potential Skills** and **Skill Improvements** first record a sighting with
      `hindsight.py candidate --key <slug> --session <id>` and file **only if** it
