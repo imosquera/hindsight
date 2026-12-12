@@ -34,7 +34,7 @@ the two jobs separate.
 
 - **Report** — `~/Code/agent-os/entries/report-<date>.md`, the full write-up and
   the complete historical record (append-only; never deduped). Get the exact path
-  (and auto-create the dir) from `hindsight.py report-path <date>`. **Every run
+  (and auto-create the dir) from `python3 <skill-dir>/hindsight.py report-path <date>`. **Every run
   writes one**, to that canonical filename with no suffix — see Run-it step 3.
 - **GitHub issues** — actionable findings (Skill Improvements, Potential Skills,
   Script Extractions) are auto-filed as issues in the **current repo**, labeled
@@ -51,13 +51,16 @@ the two jobs separate.
 - **`hindsight.py`** — the deterministic parts: which transcripts are new
   (scoped, filtered, time-bounded), rolling the watermark, the candidate ledger,
   and pruning MEMORY.md. All judgment stays with the model.
+  Always run it as `python3 <skill-dir>/hindsight.py <command>`, where
+  `<skill-dir>` is the directory holding this SKILL.md. Don't call a bare
+  `hindsight.py`: it isn't on PATH.
 - **`reference/speckit.md`** — how spec-kit presets/extensions/templates/commands
   compose, so speckit findings (routed to `speckit-squads`) name the layer that
   actually owns the behavior instead of a generated copy.
 
 ## Scope of the scan (handled by the script)
 
-`hindsight.py new-transcripts` already applies three bounds so you don't have to:
+`python3 <skill-dir>/hindsight.py new-transcripts` already applies three bounds so you don't have to:
 
 - **This project only** — the main repo's transcript dir **plus its
   `<repo>.worktrees/*` dirs**, resolved from the canonical repo root (works from
@@ -207,7 +210,7 @@ are memory, not tracked work.
     Parallelization Opportunities.** Suggesting a new skill, a change to an
     existing one, or a serial→parallel restructuring is cheap to over-do and
     annoying to get wrong, so these must be seen *consistently over time* before
-    they earn an issue. Every run, record the sighting with `hindsight.py
+    they earn an issue. Every run, record the sighting with `python3 <skill-dir>/hindsight.py
     candidate` (below);
     only file when it reports `ready`. Do not file a one-off suggestion, however
     tempting — a single friction event is a report/MEMORY note, not an issue yet.
@@ -242,7 +245,7 @@ are memory, not tracked work.
 - **How** — write the body to a file (or pipe on stdin) and call:
 
   ```
-  hindsight.py gh-issue --title "<finding title>" --body-file <path>
+  python3 <skill-dir>/hindsight.py gh-issue --title "<finding title>" --body-file <path>
   ```
 
   The script prefixes the title with `[hindsight] `, ensures the `hindsight`
@@ -272,7 +275,7 @@ Every run, for each Potential Skill, Skill Improvement, or Parallelization
 Opportunity finding:
 
 ```
-hindsight.py candidate --key <slug> --session <session-id> [--session <id> ...]
+python3 <skill-dir>/hindsight.py candidate --key <slug> --session <session-id> [--session <id> ...]
 ```
 
 - **Key** — a stable slug you reuse for the same idea every run, namespaced by
@@ -287,7 +290,7 @@ hindsight.py candidate --key <slug> --session <session-id> [--session <id> ...]
   noticed. If `ready` is false, leave it in the report/MEMORY with its current
   count ("seen in 2 sessions over 6 days") and file nothing.
 - **When `ready` is true**, file the issue (with the speckit routing rule above),
-  then call `hindsight.py candidate --key <slug> --filed` so it isn't re-filed on
+  then call `python3 <skill-dir>/hindsight.py candidate --key <slug> --filed` so it isn't re-filed on
   later runs. Span is measured from when hindsight first noticed it, so nothing
   is ever ready on its first sighting — that's the point.
 
@@ -331,12 +334,12 @@ suspect matters is `low`; a pattern seen three times is `high`.
 
 ## Run it
 
-1. `hindsight.py new-transcripts` → transcript paths to read (first run is
+1. `python3 <skill-dir>/hindsight.py new-transcripts` → transcript paths to read (first run is
    bounded to the last 3 days automatically; pass a day count to widen).
 2. Read them; extract per the categories above, applying "Be specific" and
    "Do not add." Prefer evidence you can quote.
 3. **Always write the report — this step is never skipped.** Write it to the
-   **exact** path from `hindsight.py report-path <date>`
+   **exact** path from `python3 <skill-dir>/hindsight.py report-path <date>`
    (`~/Code/agent-os/entries/report-<date>.md`; the command creates the dir),
    one section per non-empty category, entries in the format above. Non-negotiable
    rules:
@@ -355,22 +358,22 @@ suspect matters is `low`; a pattern seen three times is `high`.
    candidate finding still holds at HEAD (**Already fixed → don't file**):
    - **Script Extractions** file immediately.
    - **Potential Skills** and **Skill Improvements** first record a sighting with
-     `hindsight.py candidate --key <slug> --session <id>` and file **only if** it
+     `python3 <skill-dir>/hindsight.py candidate --key <slug> --session <id>` and file **only if** it
      reports `ready` (≥3 sessions, ≥3 days); then mark it `--filed`. Otherwise
      leave it in the report with its running count.
-   To file, write the body to a file and call `hindsight.py gh-issue --title "…"
+   To file, write the body to a file and call `python3 <skill-dir>/hindsight.py gh-issue --title "…"
    --body-file …` — adding `--repo imosquera/speckit-squads` for any speckit
    finding. Take the returned `number`/`url` and add the `Issue:` line to that
    entry in the report. Dedup makes re-runs safe; if the call returns
    `{"error": …}` (no `gh`, no remote), note it in the report and carry on.
 5. **Prepend** the durable, project-specific learnings to the top of the
-   canonical MEMORY.md — get its path from `hindsight.py memory-path`, which
+   canonical MEMORY.md — get its path from `python3 <skill-dir>/hindsight.py memory-path`, which
    resolves the **main** repo's memory even when cwd is a linked worktree (a
    worktree has its own throwaway memory dir; writing there fragments
    learnings). Only prepend entries that clear the "Do not add" bar.
    Unlike the report, MEMORY.md is **deduped, not append-only** — the report is
    the full historical record; MEMORY.md holds only the current, non-redundant set.
-   **Dedup is a hard gate (required — never skip it):** run `hindsight.py
+   **Dedup is a hard gate (required — never skip it):** run `python3 <skill-dir>/hindsight.py
    memory-titles` **before writing** — it lists the date-stripped titles already
    present in **both** MEMORY.md and `MEMORY.archive.md`. Then, for every
    candidate:
@@ -385,10 +388,10 @@ suspect matters is `low`; a pattern seen three times is `high`.
    format, create it in that same memory dir and add the one-line index pointer
    instead.) When prepending, insert **directly after `<!-- hindsight:start -->`**
    so newest stays on top and the fenced region stays intact.
-6. `hindsight.py prune` — archive the oldest fenced entries to
+6. `python3 <skill-dir>/hindsight.py prune` — archive the oldest fenced entries to
    `MEMORY.archive.md` if MEMORY.md has grown past the byte cap (~6 KB). Safe to
    run every time; it's a no-op when under budget.
-7. `hindsight.py commit-scan` — roll the watermark, **only after** a successful
+7. `python3 <skill-dir>/hindsight.py commit-scan` — roll the watermark, **only after** a successful
    write, so a failure re-reads rather than skips.
 8. Report to the user: the report path, a count per category, and surface the
    **Patterns & Anti-patterns**, **Potential Skills**, **Script Extractions**,
@@ -407,7 +410,7 @@ project drifts more than a day without a scan.
 
 **Nightly cross-project run.** hindsight stays per-project scoped so learnings
 never bleed between repos — the nightly job just runs that scoped flow once per
-project. `hindsight.py list-projects` prints every git-repo root with transcript
+project. `python3 <skill-dir>/hindsight.py list-projects` prints every git-repo root with transcript
 activity in the window (recovered from each transcript's `cwd`, so the lossy
 `~/.claude/projects` encoding isn't a problem). The driver iterates those roots,
 and **for each** cds into the root and runs the full flow (steps 1–7 in **Run
