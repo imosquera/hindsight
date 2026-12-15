@@ -7,7 +7,7 @@ transcripts are new?" and rolls the watermark.
 ponytail: two ops + a watermark file. No ledger, no DB — the report is the
 artifact and MEMORY.md is the durable store, so there's nothing to track here.
 """
-import json, os, subprocess, sys, time
+import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
 HOME = Path(os.environ.get("HINDSIGHT_HOME", Path.home() / ".claude" / "skill-learnings"))
@@ -256,13 +256,19 @@ def cmd_gh_issue(argv):
     Body comes from --body-file (path, or '-' for stdin). Prints JSON with the
     issue number and url so the model can stamp it back into the report.
 
+    Writes to GitHub ONLY with --yes (the user approved this issue, or opted in
+    to unattended filing). Without it this is a read-only preview: it reports an
+    existing dup if there is one, else {"draft": true, ...}, and creates nothing.
+
     Fails soft: if gh is missing/unauthed or there's no remote, prints
     {"error": ...} with rc=0-ish semantics so an unattended run logs and moves on
     rather than aborting the whole scan."""
     title = repo = body_file = None
+    yes = False
     i = 0
     while i < len(argv):
-        if argv[i] == "--title": title = argv[i + 1]; i += 2
+        if argv[i] == "--yes": yes = True; i += 1
+        elif argv[i] == "--title": title = argv[i + 1]; i += 2
         elif argv[i] == "--body-file": body_file = argv[i + 1]; i += 2
         elif argv[i] == "--repo": repo = argv[i + 1]; i += 2
         else: sys.exit(f"gh-issue: unknown arg {argv[i]}")
@@ -270,7 +276,7 @@ def cmd_gh_issue(argv):
         sys.exit("gh-issue: --title is required")
     body = sys.stdin.read() if (body_file in (None, "-")) else Path(body_file).read_text()
 
-    if subprocess.run(["which", "gh"], capture_output=True).returncode != 0:
+    if not shutil.which("gh"):
         print(json.dumps({"error": "gh not installed", "title": title})); return
     # Resolve the target repo up front so a missing remote is a clean skip.
     # `gh repo view` takes the repo as a positional arg, not -R (unlike issue
@@ -287,6 +293,8 @@ def cmd_gh_issue(argv):
     if existing:
         rc, url, _ = _gh(["issue", "view", str(existing), "--json", "url", "-q", ".url"], repo)
         print(json.dumps({"number": existing, "url": url, "existing": True, "repo": slug})); return
+    if not yes:                                   # approval gate: preview, never write
+        print(json.dumps({"draft": True, "title": title, "repo": slug})); return
 
     # Best-effort: ensure the label exists so --label doesn't fail the create.
     _gh(["label", "create", ISSUE_LABEL, "--force", "--color", "5319e7",
@@ -398,6 +406,29 @@ def selfcheck():
     with contextlib.redirect_stdout(buf2):
         cmd_candidate(["--key", "demo-skill", "--session", "s4"])
     assert json.loads(buf2.getvalue())["ready"] is False, "filed candidate must not re-ready"
+    # approval gate: gh-issue without --yes must never issue a write call
+    global _gh
+    real_gh, real_which, calls = _gh, shutil.which, []
+    def fake_gh(args, repo=None):
+        calls.append(args[:2])
+        if args[:2] == ["repo", "view"]: return 0, "o/r", ""
+        if args[:2] == ["issue", "list"]: return 0, "[]", ""
+        if args[:2] == ["issue", "create"]: return 0, "https://github.com/o/r/issues/7", ""
+        return 0, "", ""
+    _gh, shutil.which = fake_gh, (lambda _: "/bin/gh")
+    body = Path(d) / "body.md"; body.write_text("b")
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_gh_issue(["--title", "t", "--body-file", str(body)])
+        assert json.loads(buf.getvalue())["draft"] is True, "no --yes should be a draft"
+        assert not [c for c in calls if c[1] in ("create",)], "wrote to GitHub without --yes"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_gh_issue(["--title", "t", "--body-file", str(body), "--yes"])
+        assert json.loads(buf.getvalue())["number"] == 7, "--yes should file"
+    finally:
+        _gh, shutil.which = real_gh, real_which
     print("selfcheck ok")
 
 if __name__ == "__main__":
@@ -405,7 +436,7 @@ if __name__ == "__main__":
     if not a:
         sys.exit("usage: hindsight.py {new-transcripts [days]|list-projects [days]|"
                  "memory-path|memory-titles|report-path [date]|"
-                 "gh-issue --title T [--body-file F|-] [--repo SLUG]|"
+                 "gh-issue --title T [--body-file F|-] [--repo SLUG] [--yes]|"
                  "candidate --key SLUG [--session ID]...|[--filed]|"
                  "prune [cap_bytes]|commit-scan|selfcheck}")
     if a[0] == "new-transcripts": cmd_new_transcripts(a[1] if len(a) > 1 else None)

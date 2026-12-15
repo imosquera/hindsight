@@ -7,8 +7,9 @@ description: >-
   turning into conventions, then producing a dated report and prepending the
   project-specific keepers to MEMORY.md. Use it whenever you say "hindsight",
   "what did we learn", "session debrief", or "what should I remember from this",
-  or at the end of a substantial session, and it will also auto-file GitHub
-  issues in the current repo for the actionable findings while staying read-only
+  or at the end of a substantial session. It drafts GitHub issues for the
+  actionable findings and files them only after you approve each one (or when
+  you have explicitly opted in to unattended filing), while staying read-only
   against your skills.
 ---
 
@@ -37,9 +38,10 @@ the two jobs separate.
   (and auto-create the dir) from `python3 <skill-dir>/hindsight.py report-path <date>`. **Every run
   writes one**, to that canonical filename with no suffix — see Run-it step 3.
 - **GitHub issues** — actionable findings (Skill Improvements, Potential Skills,
-  Script Extractions) are auto-filed as issues in the **current repo**, labeled
-  `hindsight`, and the returned issue number/URL is stamped back into the report
-  entry. Dedup is by exact title, so re-runs never double-file.
+  Script Extractions) are **drafted** as issues for the **current repo**. Nothing
+  is filed until the user approves it (see **Approval**); approved issues are
+  labeled `hindsight` and their number/URL is stamped back into the report entry.
+  Dedup is by exact title, so re-runs never double-file.
 - **MEMORY.md** — the project memory index (the one in your context). Durable
   learnings get **prepended** inside a fenced region marked
   `<!-- hindsight:start -->` … `<!-- hindsight:end -->`. Only that region is
@@ -198,21 +200,21 @@ names the candidate; it never writes the script itself.
 ## Filing issues
 
 Three categories are actionable enough to belong in an issue tracker, so
-hindsight auto-files them as GitHub issues: **Skill Improvements**, **Potential
+hindsight drafts them as GitHub issues, filed only with approval: **Skill Improvements**, **Potential
 Skills**, and **Script Extractions**. The other categories (Decisions,
 Learnings, Open Tasks, References, Patterns) stay in the report/MEMORY.md — they
 are memory, not tracked work.
 
 - **What to file, and when** — two tiers:
   - **Immediate — Script Extractions.** One concrete deterministic step in
-    existing code; file right away (skip a `low`-confidence one not worth an entry).
+    existing code; draft right away (skip a `low`-confidence one not worth an entry).
   - **Recurrence-gated — Potential Skills, Skill Improvements, AND
     Parallelization Opportunities.** Suggesting a new skill, a change to an
     existing one, or a serial→parallel restructuring is cheap to over-do and
     annoying to get wrong, so these must be seen *consistently over time* before
     they earn an issue. Every run, record the sighting with `python3 <skill-dir>/hindsight.py
     candidate` (below);
-    only file when it reports `ready`. Do not file a one-off suggestion, however
+    only draft when it reports `ready`. Do not file a one-off suggestion, however
     tempting — a single friction event is a report/MEMORY note, not an issue yet.
   Never file the memory-only categories (Decisions, Learnings, Open Tasks,
   References, Patterns).
@@ -248,14 +250,29 @@ are memory, not tracked work.
   python3 <skill-dir>/hindsight.py gh-issue --title "<finding title>" --body-file <path>
   ```
 
-  The script prefixes the title with `[hindsight] `, ensures the `hindsight`
-  label exists, **dedups by exact title** (a re-run of the same finding returns
-  the existing issue, `"existing": true`, and files nothing new), then prints
-  JSON: `{"number", "url", "existing", "repo"}`. It **fails soft** — if `gh` is
+  Without `--yes` this is a **read-only preview**: it prefixes the title with
+  `[hindsight] `, **dedups by exact title** (an existing issue, open or closed,
+  comes back as `{"number", "url", "existing": true, "repo"}`), and otherwise
+  prints `{"draft": true, "title", "repo"}` — it creates nothing. Only with
+  `--yes` does it ensure the `hindsight` label and create the issue, printing
+  `{"number", "url", "existing": false, "repo"}`. It **fails soft** — if `gh` is
   missing/unauthed or there's no remote, it prints `{"error": ...}` and the scan
   continues rather than aborting.
-- **Auto-create always** — file on every run, including unattended nightly runs.
-  No confirmation step. Dedup is what keeps repeated runs safe.
+- **Approval** — creating an issue is an outward-facing write, so it needs a
+  per-issue yes:
+  - **Interactive run** — preview every candidate first, then show the user the
+    drafts (title, target repo, one-line body summary) and ask which to file
+    (AskUserQuestion, multi-select). Re-run `gh-issue … --yes` **only** for the
+    ones they pick. Declined drafts stay in the report as `Issue: proposed
+    (not filed)`; don't mark their candidate `--filed`.
+  - **Unattended run** (launchd/nightly, nobody to ask) — **never pass `--yes`**
+    unless the environment has `HINDSIGHT_AUTO_FILE=1`, the user's explicit
+    opt-in to unattended filing. Without it, leave every draft in the report as
+    `Issue: proposed (not filed)` with its full title and body, so the user can
+    file it on their next interactive run.
+- **Keep bodies safe to publish** — an issue leaves the machine and may be
+  public. Quote only the minimal line needed; never paste secrets, tokens,
+  credentials, personal data, or long transcript excerpts into a body.
 - **Stamp the ID back** — take the returned `number`/`url` and add an
   `Issue:` line to that finding's entry in the report (see Entry format), so the
   report and the tracker stay cross-linked.
@@ -289,8 +306,8 @@ python3 <skill-dir>/hindsight.py candidate --key <slug> --session <session-id> [
   It's true only after **≥ 3 distinct sessions** and **≥ 3 days** since first
   noticed. If `ready` is false, leave it in the report/MEMORY with its current
   count ("seen in 2 sessions over 6 days") and file nothing.
-- **When `ready` is true**, file the issue (with the speckit routing rule above),
-  then call `python3 <skill-dir>/hindsight.py candidate --key <slug> --filed` so it isn't re-filed on
+- **When `ready` is true**, draft the issue (with the speckit routing rule above);
+  once it is actually filed (approved, `--yes`), call `python3 <skill-dir>/hindsight.py candidate --key <slug> --filed` so it isn't re-filed on
   later runs. Span is measured from when hindsight first noticed it, so nothing
   is ever ready on its first sighting — that's the point.
 
@@ -322,12 +339,13 @@ Both the report entries and the MEMORY.md prepends use this shape:
 - Observation: [what you noticed]
 - Action: [what to do or avoid going forward]
 - Confidence: [high / medium / low]
-- Issue: [#123 or the issue URL — only for filed findings]
+- Issue: [#123 or the issue URL if filed; "proposed (not filed)" if drafted]
 ```
 
 The `Issue:` line appears only on the three actionable categories that get
 filed (Skill Improvements, Potential Skills, Script Extractions), carrying the
-number/URL returned by `gh-issue`. Memory-only entries omit it.
+number/URL returned by `gh-issue`, or `proposed (not filed)` for a draft awaiting
+approval. Memory-only entries omit it.
 
 `Confidence` reflects how sure you are the learning generalizes — a one-off you
 suspect matters is `low`; a pattern seen three times is `high`.
@@ -354,18 +372,21 @@ suspect matters is `low`; a pattern seen three times is `high`.
    - **If that file already exists, append** a new dated, labeled section to it
      (e.g. `## Run <time> — <scope>`) rather than overwriting or forking a new
      file — so multiple runs on the same day accumulate in one place.
-4. **File issues** per the two tiers in **Filing issues**, after checking each
-   candidate finding still holds at HEAD (**Already fixed → don't file**):
-   - **Script Extractions** file immediately.
+4. **Draft, then file approved issues** per the two tiers and the **Approval**
+   rule in **Filing issues**, after checking each candidate finding still holds
+   at HEAD (**Already fixed → don't file**):
+   - **Script Extractions** are drafted immediately.
    - **Potential Skills** and **Skill Improvements** first record a sighting with
-     `python3 <skill-dir>/hindsight.py candidate --key <slug> --session <id>` and file **only if** it
-     reports `ready` (≥3 sessions, ≥3 days); then mark it `--filed`. Otherwise
-     leave it in the report with its running count.
-   To file, write the body to a file and call `python3 <skill-dir>/hindsight.py gh-issue --title "…"
+     `python3 <skill-dir>/hindsight.py candidate --key <slug> --session <id>` and are drafted **only if** it
+     reports `ready` (≥3 sessions, ≥3 days); once filed, mark it `--filed`.
+     Otherwise leave it in the report with its running count.
+   To preview, write the body to a file and call `python3 <skill-dir>/hindsight.py gh-issue --title "…"
    --body-file …` — adding `--repo imosquera/speckit-squads` for any speckit
-   finding. Take the returned `number`/`url` and add the `Issue:` line to that
-   entry in the report. Dedup makes re-runs safe; if the call returns
-   `{"error": …}` (no `gh`, no remote), note it in the report and carry on.
+   finding. Get approval (interactive) or check `HINDSIGHT_AUTO_FILE=1`
+   (unattended), then repeat the call with `--yes` for each approved draft. Add
+   the `Issue:` line to that entry in the report (number/URL, or `proposed (not
+   filed)`). If the call returns `{"error": …}` (no `gh`, no remote), note it in
+   the report and carry on.
 5. **Prepend** the durable, project-specific learnings to the top of the
    canonical MEMORY.md — get its path from `python3 <skill-dir>/hindsight.py memory-path`, which
    resolves the **main** repo's memory even when cwd is a linked worktree (a
@@ -414,13 +435,16 @@ project. `python3 <skill-dir>/hindsight.py list-projects` prints every git-repo 
 activity in the window (recovered from each transcript's `cwd`, so the lossy
 `~/.claude/projects` encoding isn't a problem). The driver iterates those roots,
 and **for each** cds into the root and runs the full flow (steps 1–7 in **Run
-it**): scan → report → file issues into *that* repo → prepend memory → prune →
+it**): scan → report → draft issues for *that* repo → prepend memory → prune →
 commit. Because each repo is handled in its own working dir, every issue lands in
 the correct tracker and each MEMORY.md stays scoped.
 
 The per-project prompt is roughly: "Run hindsight over this repo's transcripts
 since the last scan; write the report and prepend durable learnings to
-MEMORY.md; auto-file GitHub issues for Skill Improvements, Potential Skills,
-Script Extractions, and Parallelization Opportunities, stamping the issue IDs
-back into the report; then summarize patterns and the filed issues." The nightly
-wrapper runs that prompt once per root from `list-projects`.
+MEMORY.md; draft GitHub issues for Skill Improvements, Potential Skills,
+Script Extractions, and Parallelization Opportunities into the report; then
+summarize patterns and the proposed issues." Unattended runs don't file: the
+drafts wait in the report for an interactive run to approve. To let the nightly
+job file without asking, set `HINDSIGHT_AUTO_FILE=1` in the launchd job's
+environment — an explicit opt-in, off by default. The nightly wrapper runs that
+prompt once per root from `list-projects`.

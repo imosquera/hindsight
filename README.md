@@ -61,5 +61,11 @@ entries land) so nothing gets re-added after it's aged out.
 
 hindsight is intentionally **read-only with respect to other skills**: it
 recommends changes (which skill, what to fix, why) but never edits them —
-that's a job for `skill-creator`. It only ever writes its own report and
+that's a job for `skill-creator`. Locally it only writes its own report and
 memory files.
+
+For actionable findings it drafts GitHub issues, but **files nothing without
+approval**: in an interactive session it asks you which drafts to file; in an
+unattended (scheduled) run it leaves them in the report as proposed. To let a
+scheduled run file issues on its own, set `HINDSIGHT_AUTO_FILE=1` in that job's
+environment.
