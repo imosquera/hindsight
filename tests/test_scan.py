@@ -68,11 +68,17 @@ class ScanTest(unittest.TestCase):
 
     def test_transcript_written_during_the_run_is_seen_next_time(self):
         now = int(time.time())
+        clock = [now]
         a, b = self.transcript(self.enc, "a.jsonl"), self.transcript(self.enc, "b.jsonl")
-        with mock.patch.object(h.time, "time", lambda: now):
-            self.assertCountEqual(self.scan()[0], [a, b])
-        os.utime(a, (now + 30,) * 2)                            # appended after it was listed
-        with mock.patch.object(h.time, "time", lambda: now + 60):
+        real = h._transcripts
+        def slow_listing(*args):
+            yield from real(*args)
+            os.utime(a, (now + 30,) * 2)                        # appended after it was listed
+            clock[0] = now + 60
+        with mock.patch.object(h.time, "time", lambda: clock[0]):
+            with mock.patch.object(h, "_transcripts", slow_listing):
+                self.assertCountEqual(self.scan()[0], [a, b])
+            self.assertEqual(h._state()["pending_scans"][self.key], now)
             self.commit()
             self.assertEqual(self.scan()[0], [a])
 
@@ -82,10 +88,25 @@ class ScanTest(unittest.TestCase):
         self.commit()
         st = h._state()
         self.assertEqual((st["scans"][self.key], st["pending_scans"]), (start, {}))
-        st["scans"][self.key] = start + 100; st["pending_scans"][self.key] = start
+        st["pending_scans"][self.key] = start - 100
         h.STATE.write_text(json.dumps(st))
         self.commit()
-        self.assertEqual(h._state()["scans"][self.key], start + 100)
+        self.assertEqual(h._state()["scans"][self.key], start)
+
+    def test_future_watermark_is_ignored_and_replaced(self):
+        self.set_watermark(-30 * DAY)
+        t = self.transcript(self.enc)
+        got, err = self.scan()
+        self.assertEqual(got, [t])
+        self.assertIn("future", err)
+        self.commit()
+        self.assertLessEqual(h._state()["scans"][self.key], time.time())
+
+    def test_legacy_global_watermark_is_ignored(self):
+        self.home.mkdir()
+        h.STATE.write_text(json.dumps({"last_scan": int(time.time())}))
+        t = self.transcript(self.enc, age=DAY)
+        self.assertEqual(self.scan(), ([t], ""))
 
     def test_commit_without_pending_scan_changes_nothing(self):
         self.set_watermark(DAY)
@@ -134,8 +155,49 @@ class ScanTest(unittest.TestCase):
         self.transcript(self.enc, age=10 * DAY)
         self.assertEqual(self.scan(), ([], ""))
 
+    def git_init(self, path):
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+
+    def test_list_projects_includes_unscanned_gap_of_scanned_repos_only(self):
+        other = self.user / "other"
+        for r in (self.repo, other):
+            self.git_init(r)
+        self.set_watermark(10 * DAY)
+        for i in range(3):
+            self.transcript(self.enc, f"{i}.jsonl", age=5 * DAY)
+        self.transcript("other", age=5 * DAY, cwd=other)        # no watermark: window only
+        with mock.patch.object(h, "_root_of", side_effect=h._root_of) as root_of:
+            self.assertEqual(self.run_cmd("list-projects")[1].splitlines(), [str(self.repo)])
+        self.assertEqual(root_of.call_count, 2, "git should run once per cwd")
+        self.set_watermark(4 * DAY)                             # already scanned
+        self.assertEqual(self.run_cmd("list-projects")[1], "")
+
+    def test_list_projects_maps_deleted_worktrees_to_their_repo(self):
+        self.git_init(self.repo)
+        for gone in (f"{self.repo}/.claude/worktrees/x", f"{self.repo}.worktrees/x"):
+            with self.subTest(gone):
+                self.transcript("p", cwd=gone)
+                self.assertEqual(self.run_cmd("list-projects")[1].splitlines(), [str(self.repo)])
+        for gone in (f"{self.repo}/sub", f"{self.user}/gone.worktrees/x", "/.worktrees/x"):
+            with self.subTest(gone):
+                self.transcript("p", cwd=gone)
+                self.assertEqual(self.run_cmd("list-projects")[1], "")
+
+    def test_list_projects_survives_bad_lines(self):
+        self.git_init(self.repo)
+        t = Path(self.transcript(self.enc))
+        t.write_bytes(b'{bad\n[1]\n\xff\n' + t.read_bytes())
+        self.assertEqual(self.run_cmd("list-projects")[1].splitlines(), [str(self.repo)])
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permissions")
+    def test_list_projects_warns_about_unreadable_transcripts(self):
+        os.chmod(self.transcript(self.enc), 0)
+        rc, out, err = self.run_cmd("list-projects")
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("warning", err)
+
     def test_list_projects(self):
-        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.git_init(self.repo)
         self.transcript(self.enc)
         self.transcript(self.enc + "-worktrees-a")
         self.transcript("old", age=10 * DAY, cwd=self.user)

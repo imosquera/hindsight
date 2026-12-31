@@ -143,9 +143,12 @@ def cmd_new_transcripts(days=None):
         st.setdefault("pending_scans", {}).pop(key, None)   # left by a run that never committed
     # Per-repo watermark: the nightly cross-project run scans several repos in
     # sequence, so a single shared watermark would let the first repo's fresh
-    # commit-scan mask older transcripts in every repo scanned after it. Fall
-    # back to the legacy global `last_scan` for state files written before this.
-    prev = st.get("scans", {}).get(key, st.get("last_scan", 0))
+    # commit-scan mask older transcripts in every repo scanned after it.
+    prev = st.get("scans", {}).get(key, 0)
+    if prev > start:
+        print("warning: this repo's last scan time is in the future (was the clock wrong?); "
+              f"ignoring it and looking back {days} days", file=sys.stderr)
+        prev = 0
     errors, new, skipped = [], [], 0
     try:
         for path, mtime in _transcripts(_project_dirs(), errors.append):
@@ -313,7 +316,8 @@ def cmd_commit_scan():
             print(json.dumps({"error": "no pending scan for this repo; run new-transcripts first"}))
             sys.exit(1)                         # leaves state.json untouched
         scans = st.setdefault("scans", {})
-        scans[key] = max(start, scans.get(key, 0))
+        prev = scans.get(key, 0)
+        scans[key] = start if prev > time.time() else max(start, prev)  # future = bad clock
     print(json.dumps(st))
 
 def _split_entries(region):
@@ -430,44 +434,59 @@ def cmd_gh_issue(title, body_file=None, repo=None, yes=False):
 
 def _cwd_of(transcript):
     """First `cwd` recorded in a transcript — recovers a project's real path from
-    its lossy-encoded ~/.claude/projects dir name."""
-    try:
-        with open(transcript) as f:
-            for line in f:
-                cwd = json.loads(line).get("cwd")
-                if cwd:
-                    return cwd
-    except Exception:
-        pass
+    its lossy-encoded ~/.claude/projects dir name. None if there isn't one."""
+    with open(transcript, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+            except (ValueError, RecursionError):    # e.g. a half-written line
+                continue
+            cwd = rec.get("cwd") if isinstance(rec, dict) else None
+            if cwd and isinstance(cwd, str):
+                return cwd
     return None
+
+def _root_of(cwd):
+    """Main-repo root for a session's cwd, or None. A deleted worktree's sessions
+    still belong to its repo, so fall back to the path before the worktree part."""
+    if not os.path.isdir(cwd):
+        cwd = re.split(r"/\.claude/worktrees/|\.worktrees/", cwd)[0]
+        if not os.path.isdir(cwd):
+            return None
+    rc = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"],
+                        capture_output=True, text=True)
+    if rc.returncode != 0:
+        return None
+    return str((Path(cwd) / rc.stdout.strip()).resolve().parent)
 
 def cmd_list_projects(days=None):
     """Distinct git-repo roots with transcript activity in the last `days`
-    (DEFAULT_FIRST_RUN_DAYS), across ALL projects under ~/.claude/projects. For the nightly cross-project
-    run: the driver cds into each root and runs the normal per-project flow, so
-    each repo's memory/report/issues stay scoped. One root per line."""
+    (DEFAULT_FIRST_RUN_DAYS) or since that repo's own last scan, across ALL
+    projects under ~/.claude/projects. For the nightly cross-project run: the
+    driver cds into each root and runs the normal per-project flow, so each
+    repo's memory/report/issues stay scoped. One root per line."""
     proj = Path.home() / ".claude" / "projects"
     if not proj.exists():
         return
     floor = int(time.time()) - (days or DEFAULT_FIRST_RUN_DAYS) * 86400
-    roots, seen = [], set()
+    scans = {k: v for k, v in _state().get("scans", {}).items() if v}
+    oldest = min([floor, *scans.values()])      # before this, no repo can want it: don't open it
+    by_cwd, roots = {}, {}                      # roots: a dict used as an ordered set
     warn = lambda e: print(f"warning: skipped while listing projects: {e}", file=sys.stderr)
     for t, mtime in _transcripts(proj.iterdir(), warn):
-        if mtime < floor:
+        if mtime < oldest:
             continue
-        cwd = _cwd_of(t)
-        if not cwd or not Path(cwd).exists():
+        try:
+            cwd = _cwd_of(t)
+        except OSError as e:
+            warn(e); continue
+        if not cwd:
             continue
-        rc = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"],
-                            capture_output=True, text=True)
-        if rc.returncode != 0:
-            continue
-        common = Path(rc.stdout.strip())
-        if not common.is_absolute():
-            common = Path(cwd) / common
-        root = str(common.resolve().parent)
-        if root not in seen:
-            seen.add(root); roots.append(root)
+        if cwd not in by_cwd:
+            by_cwd[cwd] = _root_of(cwd)
+        root = by_cwd[cwd]
+        if root and mtime >= min(floor, scans.get(root, floor)):
+            roots[root] = True
     for r in roots:
         print(r)
 
