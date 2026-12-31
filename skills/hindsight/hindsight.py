@@ -183,29 +183,74 @@ def cmd_report_path(date=None):
     REPORT_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     print(REPORT_DIR / f"report-{date}.md" if date else REPORT_DIR)
 
+# An entry header is a whole line `**YYYY-MM-DD — Title**` (em dash, en dash or
+# hyphen). Other bold lines (`**Why**`, `**Note:** ...`) are entry body.
+ENTRY_HEADER = re.compile(r"^\*\*\d{4}-\d{2}-\d{2}[ \t]*[—–-][ \t]*((?:(?!\*\*).)+)\*\*[ \t\r]*$", re.M)
+POINTER = re.compile(r"^[ \t]*[-*][ \t]+\[((?:(?!\]\().)+)\]\([^)\n]*\.md[^)\n]*\)", re.M)
+
 def _entry_titles(path):
-    """Entry title lines (the `**...**` headers) in a MEMORY-style file, with the
-    leading date stripped so dedup keys on the SUBSTANCE, not the day it landed."""
-    out = []
+    """Entry titles in a MEMORY-style file, without the leading date so dedup keys
+    on the SUBSTANCE, not the day it landed."""
     if not Path(path).exists():
-        return out
-    for line in Path(path).read_text().splitlines():
-        if line.startswith("**") and line.rstrip().endswith("**"):
-            t = line.strip().strip("*").strip()
-            t = re.sub(r"^\d{4}-\d{2}-\d{2}\s*[—-]\s*", "", t)   # drop leading date
-            out.append(t.lower())
+        return []
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    return [t.strip().lower() for t in ENTRY_HEADER.findall(text)]
+
+def _frontmatter_titles(path):
+    """`name` and `description` from a memory file's YAML frontmatter. Reads only
+    top-level plain, quoted and block (`>-`, `|`) scalars, folded to one line."""
+    lines = Path(path).read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    if not lines or lines[0].rstrip() != "---":
+        return []
+    fields, key = {}, None
+    for line in lines[1:]:
+        if line.rstrip() == "---":
+            break
+        m = re.match(r"([\w-]+):(?:\s+(.*))?$", line)
+        if m:
+            key = m.group(1); fields[key] = [m.group(2) or ""]
+        elif key and (not line.strip() or line[0] in " \t"):
+            fields[key].append(line)            # continuation of the value above
+        else:
+            key = None
+    else:
+        return []                               # never closed: not frontmatter
+    out = []
+    for parts in (fields.get("name", []), fields.get("description", [])):
+        if parts and re.match(r"[>|][-+\d]*\s*(#.*)?$", parts[0]):
+            v = " ".join(parts[1:])
+        else:
+            v = " ".join(parts).strip()
+            m = re.match(r"""(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)')\s*(?:#.*)?$""", v)
+            if m and m.group(1) is not None:
+                v = m.group(1)
+                try:
+                    v = json.loads(f'"{v}"', strict=False)
+                except ValueError:              # an escape YAML has and JSON doesn't
+                    pass
+            elif m:
+                v = m.group(2).replace("''", "'")
+        v = " ".join(v.split()).lower()
+        if v:
+            out.append(v)
     return out
 
 def cmd_memory_titles(mem=None):
-    """Existing entry titles across MEMORY.md AND MEMORY.archive.md (date-stripped,
-    lowercased), one per line. Read these before prepending so a learning already
-    captured — even one already pruned to the archive — is not re-added."""
+    """What memory already holds, lowercased, one per line: entry titles in
+    MEMORY.md AND MEMORY.archive.md (date-stripped), MEMORY.md's `- [Title](file.md)`
+    pointers, and the name/description of the one-fact files beside it. Read these
+    before prepending so a learning already captured is not re-added."""
     mem = Path(mem) if mem else _memory_path()
-    seen = set()
-    for f in (mem, mem.parent / "MEMORY.archive.md"):
-        for t in _entry_titles(f):
-            if t not in seen:
-                seen.add(t); print(t)
+    arch = mem.parent / "MEMORY.archive.md"
+    titles = _entry_titles(mem) + _entry_titles(arch)
+    if mem.exists():
+        text = mem.read_text(encoding="utf-8", errors="replace")
+        titles += [t.strip().lower() for t in POINTER.findall(text)]
+    for f in sorted(mem.parent.glob("*.md")):
+        if f.name not in (mem.name, arch.name) and f.is_file():
+            titles += _frontmatter_titles(f)
+    for t in dict.fromkeys(titles):
+        print(t)
 
 def cmd_commit_scan():
     """Roll THIS repo's watermark to now — only after a successful scan, so a
@@ -217,20 +262,10 @@ def cmd_commit_scan():
     print(json.dumps(st))
 
 def _split_entries(region):
-    """Split the fenced region into entry blocks (each starts with a '**' line)."""
-    blocks, cur = [], []
-    for line in region.strip("\n").splitlines():
-        if line.startswith("**") and cur:
-            blocks.append("\n".join(cur)); cur = [line]
-        else:
-            cur.append(line)
-    if cur:
-        blocks.append("\n".join(cur))
-    return [b.strip("\n") for b in blocks if b.strip()]
-
-def _rebuild(head, blocks, tail):
-    region = ("\n" + "\n\n".join(blocks) + "\n") if blocks else "\n"
-    return f"{head}{MARK_START}{region}{MARK_END}{tail}"
+    """Cut the fenced region at its entry headers: (text before the first header,
+    [entry, ...]). Joined back together the pieces are exactly `region`."""
+    cuts = [m.start() for m in ENTRY_HEADER.finditer(region)] + [len(region)]
+    return region[:cuts[0]], [region[i:j] for i, j in zip(cuts, cuts[1:])]
 
 def cmd_prune(cap=None, mem=None):
     """Keep MEMORY.md small (it loads every session). Entries are newest-first
@@ -241,22 +276,25 @@ def cmd_prune(cap=None, mem=None):
     mem = Path(mem) if mem else _memory_path()
     if not mem.exists():
         print(json.dumps({"skipped": "no MEMORY.md"})); return
-    text = mem.read_text()
-    if MARK_START not in text or MARK_END not in text:
+    text = mem.read_bytes().decode("utf-8")    # bytes: keep line endings as they are
+    head, start, rest = text.partition(MARK_START)
+    region, end, tail = rest.partition(MARK_END)
+    if not start or not end:                   # missing, or end only before start
         print(json.dumps({"skipped": "no hindsight markers — nothing to prune"})); return
-    head, rest = text.split(MARK_START, 1)
-    region, tail = rest.split(MARK_END, 1)
-    blocks = _split_entries(region)
+    intro, blocks = _split_entries(region)     # intro is never archived
     archived = []
-    while len(_rebuild(head, blocks, tail).encode()) > cap and len(blocks) > 1:
-        archived.append(blocks.pop())          # pop oldest (bottom)
+    while len(text.encode()) > cap and len(blocks) > 1:
+        archived.append(blocks.pop().rstrip())  # pop oldest (bottom)
+        text = head + start + intro + "".join(blocks).rstrip() + "\n" + end + tail
     if archived:
         arch = mem.parent / "MEMORY.archive.md"
-        prev = arch.read_text() if arch.exists() else "# Archived learnings (pruned from MEMORY.md)\n"
+        prev = (arch.read_bytes().decode("utf-8") if arch.exists()
+                else "# Archived learnings (pruned from MEMORY.md)\n")
+        # archive first: a crash in between duplicates entries rather than losing them
         _write_atomic(arch, prev.rstrip() + "\n\n" + "\n\n".join(archived) + "\n")
-        _write_atomic(mem, _rebuild(head, blocks, tail))
+        _write_atomic(mem, text)
     print(json.dumps({"archived": len(archived), "kept": len(blocks),
-                      "bytes": len(_rebuild(head, blocks, tail).encode()), "cap": cap}))
+                      "bytes": len(text.encode()), "cap": cap}))
 
 ISSUE_LABEL = "hindsight"          # every filed issue carries this, so re-runs can find dups
 ISSUE_PREFIX = "[hindsight] "      # title prefix: human-scannable + a coarse dedup key
