@@ -358,12 +358,142 @@ def cmd_prune(cap=None, mem=None):
 ISSUE_LABEL = "hindsight"          # every filed issue carries this, so re-runs can find dups
 ISSUE_PREFIX = "[hindsight] "      # title prefix: human-scannable + a coarse dedup key
 
+# Most to least private. gh-issue compares source and target on this scale.
+VISIBILITY = {"PRIVATE": 0, "INTERNAL": 1, "PUBLIC": 2}
+REDACTED = "[REDACTED]"
+
+# Start of a token: not mid-word, but right after an escape ("\n" in quoted JSON,
+# "%3D" in a URL) still counts.
+_START = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=%[0-9A-Fa-f]{2}))"
+# (pattern, replacement), applied in this order around _ASSIGN; see _redact.
+_HEADER_RULES = [(re.compile(rx), rep) for rx, rep in (
+    # An unterminated key block is a cut-off quote: drop everything after BEGIN.
+    (r"(?s)-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+     r".*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)", REDACTED),
+    (r"(?<=://)(?!(?:git|\[REDACTED\])@)(?:[^\s/?#\"'<>`]*@"
+     r"|[^\s/:@\"'<>`]*:(?!\d+/)[^\s\"'<>`]*?@)", REDACTED + "@"),
+    (r"(?i)(authorization[\"'`\\*]*[ \t]*[:=]\**[ \t]*[\"'`\\]*)(?!(?:[\w-]+[ \t]+)?\[REDACTED\])"
+     r"(?:[A-Za-z][\w-]*[ \t]+)?[^\s\"'`\\]+", r"\1" + REDACTED),
+    (r"(?i)(\b(?:set-)?cookie[\"'`\\*]*[ \t]*:\**[ \t]*[\"'`\\]*)[^\s=\"'`]+=[^\r\n\"'`]*", r"\1" + REDACTED),
+    (r"(?i)\b((?:bearer|basic)[ \t]+)(?=[^\s\"'`]*\d|[^\s\"'`]{20})[A-Za-z0-9._~+/=-]{8,}", r"\1" + REDACTED),
+)]
+_TOKEN_RULES = [(re.compile(rx), rep) for rx, rep in (
+    (r"gh[pousr]_[A-Za-z0-9_.-]{16,}|github_pat_\w{16,}|glpat-[\w-]{16,}", REDACTED),
+    (r"(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}", REDACTED),
+    (_START + r"sk-(?=[\w-]{0,200}[A-Z0-9])[\w-]{16,}", REDACTED),         # Anthropic, OpenAI
+    (_START + r"[rsp]k_(?:live|test)_\w{10,}|whsec_[\w+/=]{16,}", REDACTED),  # Stripe
+    (r"xox[a-z](?:\.xox[a-z])?-[\w-]{8,}|xapp-[\w-]{8,}", REDACTED),          # Slack
+    (r"hooks\.slack\.com/(?:services|workflows|triggers)/[\w/-]+"
+     r"|discord(?:app)?\.com/api/webhooks/[\w/-]+", REDACTED),
+    (r"AIza[\w-]{30,}|ya29\.[\w.-]{16,}|GOCSPX-[\w-]{16,}|1//0[\w-]{20,}", REDACTED),  # Google
+    (r"npm_[A-Za-z0-9]{30,}|pypi-[\w-]{30,}|" + _START + r"hf_[A-Za-z0-9]{30,}", REDACTED),
+    (r"eyJ[\w-]{16,}(?:\.[\w-]*)*", REDACTED),                                # JWT
+    (r"(?<![\w.+%-])(?!git@)[\w.+%-]+(?:@|%40)(?!\dx\.)(?:[\w-]+\.)+[A-Za-z]{2,}", REDACTED),  # email
+    # Home paths, plus their dash-encoded form in ~/.claude/projects dir names.
+    (r"/Users/(?!Shared\b)[^/\s\"'`<>|:;,)\]}*\\]+", "~"),
+    (r"(?:(?<![\w.-])|(?<=\\[nrt]))/home/[^/\s\"'`<>|:;,)\]}*\\]+", "~"),
+    (r"(?i)\b[A-Z]:\\{1,2}Users\\{1,2}[^\\/\s\"'`<>|:;,]+", "~"),
+    (r"(?<!\w)-(?:Users|home)-[^-/\s\"'`]+", "~"),
+    (r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\bsession_[a-z0-9]{20,}", REDACTED),
+)]
+# NAME = value, "name": "value", **Name:** value, --name value, <name>value</name>, and
+# "name is value", for secret-ish names.
+_ASSIGN = re.compile(r"""(?ix)
+    (?P<pre> (?<![\w.-]) (?P<flag> -- )?
+        (?P<key> [\w.-]*? (?: secret | token(?!i[sz]) | passw(?:or)?d | passphrase | pwd | credential
+                            | (?<![a-z0-9]) pass (?![a-z0-9]) | _auth (?![a-z0-9])
+                            | (?:api|access|private)[ ]key | key ) [\w.-]{0,40} )
+        (?: ["'`\\*]* [ \t]*
+            (?P<sep> :[ \t]*[a-z][\w.\[\]|]*[ \t]+=(?!=) | := | => | ={1,3} | :
+                    | (?<=\s) is (?=\s) | (?<=\w) > (?=[^\s<"'`]) ) \** [ \t]*
+          | (?(flag) [ \t]+ (?=[^\s-]) | (?!) ) ) )
+    (?: (?P<q> \\*["'`]) (?P<quoted> (?: \\. | [^\\\r\n] )*? ) (?P=q)
+      | (?P<cut> \\*["'`] [^\r\n]* )
+      | (?! [\w.-]+ : (?:[ \t]|$) ) (?P<bare> [^\s"'`<>]+ ) )""")
+
+def _redact_assign(m):
+    """Replacement for one _ASSIGN match, or None if the value isn't a secret."""
+    key, sep, q = m["key"], m["sep"], m["q"] or ""
+    val = m["quoted"] if m["quoted"] is not None else m["cut"] or m["bare"]
+    core = val.rstrip(".,;)")
+    if core in ("", REDACTED) or re.fullmatch(
+            r"(?i:true|false|null|none|nil|undefined)|\$\{?[A-Z_][A-Z0-9_]*\}?|<[^<>]*>|[\[{(]+", core):
+        return None
+    # Counts ("max_tokens: 4096", "pass: 12") and file:line references aren't secrets.
+    if re.search(r"(?i)(?:token|secret|password|credential|key)s$|max.?token|^pass$"
+                 r"|token.?(?:count|limit|budget|usage|size)", key) \
+            and re.fullmatch(r"~?\d[\d.,_]*[kKmMbB%]?(?:/\w+)?", core):
+        return None
+    if sep == ":" and re.search(r"\.(?!pass|pwd|key)\w{1,5}$", key) and re.fullmatch(r"\d+(?:[-:]\d+)*", core):
+        return None
+    if not re.search(r"(?i)secret|token|passw|passphrase|pwd|credential|pass(?![a-z])|_auth"
+                     r"|(?:api|access|private|signing|encryption|master|account)[_. -]?key", key) \
+            and not re.search(r"(?:^|_)KEY\d*$", key):
+        # Any other name with "key" in it is usually harmless (cache_key, keyboard).
+        if not (re.search(r"(?i)key$", key) and len(core) >= 12 and re.search(r"\d", core)):
+            return None
+    if m["bare"] and (sep or ":").lower() in (":", "is", ">"):
+        # "Token: refresh it" is prose; "password: hunter2" isn't. A lone word counts
+        # only as a whole "name: value" line.
+        start, end = m.string.rfind("\n", 0, m.start()) + 1, m.string.find("\n", m.end())
+        alone = sep == ":" and not (m.string[start:m.start()].strip(" \t\r>*+-\"'`")
+                                   or m.string[m.end():end if end >= 0 else None].strip())
+        if not (alone or len(core) >= 20 or re.search(r"\d|[^\w\s.,'/()-]|[a-z][A-Z]", core)):
+            return None
+    return m["pre"] + q + REDACTED + q
+
+def _redact(text):
+    """(text, count) with secrets, emails, home paths and session IDs removed.
+    Issues can be public, so when in doubt this removes too much. Idempotent, so
+    a redacted preview can be passed back in and still dedups."""
+    count = 0
+    def apply(rules):
+        nonlocal text, count
+        for rx, rep in rules:
+            text, n = rx.subn(rep, text)
+            count += n
+    apply(_HEADER_RULES)
+    out, pos = "", 0                              # not sub(): a kept value may hold another assignment
+    m = _ASSIGN.search(text)
+    while m:
+        new = _redact_assign(m)
+        end = m.end("pre") if new is None else m.end()
+        out += text[pos:m.start()] + (m["pre"] if new is None else new)
+        count += new is not None
+        pos, m = end, _ASSIGN.search(text, end)
+    text = out + text[pos:]
+    home = str(Path.home())                       # may be somewhere unusual, e.g. /root
+    if len(home) > 1:
+        apply([(re.compile(r"(?i)(?<![\w.-])" + re.escape(home) + r"(?![\w-])"), "~"),
+               (re.compile(r"(?<!\w)" + re.escape(re.sub(r"[^A-Za-z0-9]", "-", home)) + r"(?![A-Za-z0-9])"), "~")])
+    apply(_TOKEN_RULES)
+    return text, count
+
 def _gh(args, repo=None):
-    """Run gh, returning (rc, stdout, stderr). `repo` adds -R owner/name so the
-    call targets a chosen repo instead of cwd's remote."""
+    """Run gh, returning (rc, stdout, stderr). `repo` adds -R so the call targets a
+    chosen repo instead of cwd's remote. stderr is redacted: gh can echo its input."""
     cmd = ["gh", *args] + (["-R", repo] if repo else [])
     r = subprocess.run(cmd, capture_output=True, text=True)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+    return r.returncode, r.stdout.strip(), _redact(r.stderr.strip())[0]
+
+def _repo_info(repo=None):
+    """{"nameWithOwner", "visibility", "url"} for `repo` (default: cwd's), or None."""
+    # `gh repo view` takes the repo as a positional arg, not -R.
+    rc, out, _ = _gh(["repo", "view", "--json", "nameWithOwner,visibility,url"] + (["--", repo] if repo else []))
+    try:
+        info = json.loads(out) if rc == 0 else None
+    except ValueError:
+        return None
+    return info if isinstance(info, dict) and info.get("url") else None
+
+def _source_visibility():
+    """Rank of the repo the finding came from (cwd). That is the most private of all
+    its remotes: gh alone would pick a private fork's public upstream. Anything that
+    can't be looked up counts as private."""
+    r = subprocess.run(["git", "remote", "-v"], capture_output=True, text=True)
+    urls = {line.split("\t")[1].rsplit(" (", 1)[0] for line in r.stdout.splitlines() if "\t" in line}
+    urls = {re.sub(r"(?<=://)[^/@]*@", "", u) if u.startswith("http") else u for u in urls}
+    return min([VISIBILITY.get((_repo_info(u) or {}).get("visibility"), 0) for u in sorted(urls)], default=0)
 
 def _issue_title(raw):
     """Normalize a finding title into an idempotency-stable issue title: prefix
@@ -373,58 +503,83 @@ def _issue_title(raw):
 
 def _existing_issue(title, repo=None):
     """Return an existing issue number with this exact title (open or closed), or
-    None. gh search is fuzzy, so filter to an exact title match in Python."""
-    rc, out, _ = _gh(["issue", "list", "--state", "all", "--limit", "100",
-                      "--search", f'{title} in:title', "--json", "number,title"], repo)
-    if rc != 0 or not out:
-        return None
+    None. gh search is fuzzy, so filter to an exact title match in Python.
+    Raises ValueError if the lookup fails, so a failure can't pass for "no dup"."""
+    rc, out, err = _gh(["issue", "list", "--state", "all", "--limit", "100",
+                        "--search", f'{title} in:title', "--json", "number,title"], repo)
+    if rc != 0:
+        raise ValueError(err)
     for it in json.loads(out):
         if it.get("title") == title:
             return it["number"]
     return None
 
-def cmd_gh_issue(title, body_file=None, repo=None, yes=False):
+def _read_body(body_file):
+    """Issue body from stdin, or from a file in HOME/drafts. Nowhere else: a
+    transcript that steers the model must not get an arbitrary file published."""
+    if body_file in (None, "-"):
+        return sys.stdin.read()
+    path, drafts = Path(body_file).resolve(), (HOME / "drafts").resolve()
+    if drafts not in path.parents or not path.is_file():
+        raise ValueError("not a file in the drafts dir")
+    return path.read_text(encoding="utf-8")
+
+def cmd_gh_issue(title, body_file=None, repo=None, yes=False, allow_public=False):
     """Create (or reuse) a GitHub issue for a hindsight finding. Deterministic
     given title+body+repo: dedups by exact title so re-runs never double-file.
-    Body comes from --body-file (path, or '-' for stdin). Prints JSON with the
-    issue number and url so the model can stamp it back into the report.
+    Title and body are redacted before anything else sees them. Prints JSON with
+    the issue number and url so the model can stamp it back into the report.
 
     Writes to GitHub ONLY with --yes (the user approved this issue, or opted in
     to unattended filing). Without it this is a read-only preview: it reports an
     existing dup if there is one, else {"draft": true, ...}, and creates nothing.
+    A target more visible than the cwd repo also needs --allow-public.
 
-    Fails soft: if gh is missing/unauthed or there's no remote, prints
-    {"error": ...} with rc=0-ish semantics so an unattended run logs and moves on
-    rather than aborting the whole scan."""
-    body = sys.stdin.read() if (body_file in (None, "-")) else Path(body_file).read_text()
+    Fails soft: if gh is missing/unauthed, there's no remote, or a lookup fails,
+    prints {"error": ...} with rc=0-ish semantics so an unattended run logs and
+    moves on rather than aborting the whole scan. Nothing is filed then."""
+    title, in_title = _redact(title)
+    title = _issue_title(title)
+    try:
+        body, in_body = _redact(_read_body(body_file))
+    except (OSError, ValueError, RuntimeError):   # RuntimeError: symlink loop on 3.9
+        print(json.dumps({"error": "can't read the body: --body-file must be - (stdin) or a readable "
+                                   "UTF-8 file inside <HINDSIGHT_HOME>/drafts/", "title": title})); return
 
     if not shutil.which("gh"):
         print(json.dumps({"error": "gh not installed", "title": title})); return
-    # Resolve the target repo up front so a missing remote is a clean skip.
-    # `gh repo view` takes the repo as a positional arg, not -R (unlike issue
-    # create/list/view), so route it positionally instead of via _gh's -R.
-    view = ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]
-    if repo:
-        view.insert(2, repo)
-    rc, slug, _ = _gh(view)
-    if rc != 0:
+    # Resolve the target up front so a missing remote is a clean skip, and use its
+    # URL from here on so the repo that was checked is the one written to.
+    info = _repo_info(repo)
+    if not info:
         print(json.dumps({"error": "no gh repo (unauthed or no remote)", "title": title})); return
+    target, slug = info["url"], info.get("nameWithOwner")
+    visibility = info.get("visibility") if info.get("visibility") in VISIBILITY else "PUBLIC"
 
-    title = _issue_title(title)
-    existing = _existing_issue(title, repo)
+    try:
+        existing = _existing_issue(title, target)
+    except ValueError:
+        print(json.dumps({"error": "couldn't check for an existing issue", "title": title, "repo": slug})); return
     if existing:
-        rc, url, _ = _gh(["issue", "view", str(existing), "--json", "url", "-q", ".url"], repo)
+        rc, url, _ = _gh(["issue", "view", str(existing), "--json", "url", "-q", ".url"], target)
         print(json.dumps({"number": existing, "url": url, "existing": True, "repo": slug})); return
+    draft = {"title": title, "repo": slug, "visibility": visibility, "redacted": in_title + in_body, "body": body}
+    exposes = VISIBILITY[visibility] > _source_visibility()
+    if exposes:
+        draft["needs_allow_public"] = True
     if not yes:                                   # approval gate: preview, never write
-        print(json.dumps({"draft": True, "title": title, "repo": slug})); return
+        print(json.dumps({"draft": True, **draft})); return
+    if exposes and not allow_public:
+        print(json.dumps({"blocked": f"{slug} is {visibility}, more visible than the source repo; filing needs "
+                                     "--allow-public after the user approves this draft", **draft})); return
 
     # Best-effort: ensure the label exists so --label doesn't fail the create.
     _gh(["label", "create", ISSUE_LABEL, "--force", "--color", "5319e7",
-         "--description", "Filed by the hindsight skill"], repo)
+         "--description", "Filed by the hindsight skill"], target)
     base = ["issue", "create", "--title", title, "--body", body]
-    rc, out, err = _gh(base + ["--label", ISSUE_LABEL], repo)
+    rc, out, err = _gh(base + ["--label", ISSUE_LABEL], target)
     if rc != 0:                                   # label may be blocked; retry bare
-        rc, out, err = _gh(base, repo)
+        rc, out, err = _gh(base, target)
     if rc != 0:
         print(json.dumps({"error": err or "gh issue create failed", "title": title})); return
     url = out.splitlines()[-1].strip()            # gh prints the new issue URL last
@@ -548,12 +703,13 @@ def selfcheck():
     real_gh, real_which, calls = _gh, shutil.which, []
     def fake_gh(args, repo=None):
         calls.append(args[:2])
-        if args[:2] == ["repo", "view"]: return 0, "o/r", ""
+        if args[:2] == ["repo", "view"]:
+            return 0, '{"nameWithOwner": "o/r", "visibility": "PRIVATE", "url": "https://github.com/o/r"}', ""
         if args[:2] == ["issue", "list"]: return 0, "[]", ""
         if args[:2] == ["issue", "create"]: return 0, "https://github.com/o/r/issues/7", ""
         return 0, "", ""
     _gh, shutil.which = fake_gh, (lambda _: "/bin/gh")
-    body = Path(d) / "body.md"; body.write_text("b")
+    body = Path(d) / "drafts" / "body.md"; body.parent.mkdir(); body.write_text("b")
     try:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -603,9 +759,11 @@ def main(argv=None):
     cmd("report-path", cmd_report_path).add_argument("date", nargs="?", type=_report_date)
     c = cmd("gh-issue", cmd_gh_issue)
     c.add_argument("--title", required=True, type=_nonempty)
-    c.add_argument("--body-file", help="path, or - for stdin (default)")
+    c.add_argument("--body-file", help="file in <HINDSIGHT_HOME>/drafts/, or - for stdin (default)")
     c.add_argument("--repo", help="owner/name; default is cwd's remote")
     c.add_argument("--yes", action="store_true", help="actually file it; without this it's a preview")
+    c.add_argument("--allow-public", action="store_true",
+                   help="with --yes: the user approved filing this draft in a more visible repo")
     c = cmd("candidate", cmd_candidate)
     c.add_argument("--key", required=True, type=_nonempty)
     c.add_argument("--session", dest="sessions", action="append", default=[])
