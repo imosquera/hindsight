@@ -97,7 +97,7 @@ class MemoryTest(unittest.TestCase):
     def test_header_title_may_hold_stars_in_backticks(self):
         self.write(f"\n**2026-07-04 — Forward `**kwargs`**\n- x\n\n{MID}\n"
                    "**2026-07-01 — not** a header **here**\n")
-        self.assertEqual(self.titles(), ["forward `**kwargs`", "middle"])
+        self.assertEqual(self.titles(), ["forward `**kwargs`", "middle", "curated"])
         self.assertEqual(self.prune(1)["archived"], 1)
 
     def test_titles_print_under_a_non_utf8_locale(self):
