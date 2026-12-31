@@ -596,7 +596,8 @@ def cmd_gh_issue(title, body_file=None, repo=None, yes=False, allow_public=False
                                      "--allow-public after the user approves this draft", **draft})); return
 
     # Best-effort: ensure the label exists so --label doesn't fail the create.
-    _gh(["label", "create", ISSUE_LABEL, "--force", "--color", "5319e7",
+    # No --force: that would overwrite the color/description of a label already there.
+    _gh(["label", "create", ISSUE_LABEL, "--color", "5319e7",
          "--description", "Filed by the hindsight skill"], target)
     base = ["issue", "create", "--title", title, "--body", body]
     rc, out, err = _gh(base + ["--label", ISSUE_LABEL], target)

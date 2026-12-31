@@ -171,6 +171,13 @@ class GhIssueTest(unittest.TestCase):
         self.assertEqual(create[create.index("--body") + 1], "PASSWORD=[REDACTED]")
         self.assertEqual(create[-2:], ["-R", "https://github.com/o/src"], "must write to the repo that was checked")
 
+    def test_existing_label_is_not_overwritten(self):
+        self.fail.add("label create")                         # gh fails when the label exists
+        self.assertEqual(self.gh("--yes")["number"], 7)
+        label, issue = self.writes()
+        self.assertNotIn("--force", label)
+        self.assertIn("--label", issue)
+
     def test_more_visible_target_needs_allow_public(self):
         for repo in ("o/pub", "o/int"):
             self.calls.clear()

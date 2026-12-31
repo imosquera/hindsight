@@ -1,6 +1,6 @@
 # speckit (spec-kit) architecture — reference for hindsight
 
-Hindsight files speckit findings into `imosquera/speckit-squads`. To recommend a
+To recommend a speckit
 fix that actually sticks, it has to name the **right layer** — because the copies
 that live in a project (`.claude/skills/speckit-*`, or `.claude/commands/…` on
 older installs, and `.specify/…/.composed/…`) are

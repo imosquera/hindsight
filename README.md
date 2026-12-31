@@ -73,9 +73,10 @@ next interactive run in that repo offers them. To let a
 scheduled run file issues on its own, set `HINDSIGHT_AUTO_FILE=1` in that job's
 environment.
 
-Issues go to the current repo, except that findings about speckit go to
-`imosquera/speckit-squads` and findings about hindsight to
-`imosquera/hindsight`, both public. Recognizable secrets, emails, home paths
+Issues go to the current repo. To send some findings elsewhere, name the repo when
+you run hindsight or add a line to your own `CLAUDE.md`, such as "file hindsight
+findings about <tool> in `owner/name`". A scheduled run only ever files to the
+current repo. Recognizable secrets, emails, home paths
 and session IDs are redacted from every draft, but customer and project names are
 not, so read a draft before approving it. If the target is more visible than the repo being
 scanned, filing needs your approval of that specific draft; a scheduled run
