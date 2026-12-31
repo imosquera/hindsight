@@ -56,8 +56,7 @@ command, read a file, file an issue, skip a check).
 - **Archive** — `MEMORY.archive.md` beside MEMORY.md; `prune` moves the oldest
   entries here once MEMORY.md crosses the byte cap, so nothing is lost.
 - **Watermark** — `state.json` holds a last-scan time per repo under `scans`, so
-  each run only reads transcripts modified since that repo's last scan. (A
-  top-level `last_scan` is the legacy fallback.)
+  each run only reads transcripts modified since that repo's last scan.
 - **`hindsight.py`** — the deterministic parts: which transcripts are new
   (scoped, filtered, time-bounded), rolling the watermark, the candidate ledger,
   redacting and filing issues, and pruning MEMORY.md. All judgment stays with the model.
@@ -81,15 +80,17 @@ command, read a file, file an issue, skip a check).
   and inflate counts.
 - **Last 3 days by default** — it skips transcripts unchanged since the last
   scan and looks back at most 3 days, even on the first run. Pass a day count
-  (`new-transcripts 10`) to widen that.
+  (`new-transcripts 10`) to widen that. A repo's first scan doesn't warn about
+  older transcripts, and later scans won't pick them up, so widen it then if you
+  want them.
 
-stdout is transcript paths only; read stderr too:
+On success stdout is transcript paths only. Check the exit code and stderr too:
 
 - **A warning that transcripts were left out** means the last scan is older than
-  the window. `commit-scan` would skip them for good, so rerun with a larger day
-  count first, or say in the report what was left out.
-- **An error with exit 1** means the listing failed. Report it and stop; don't
-  run `commit-scan`.
+  the window. `commit-scan` would skip them for good, so rerun with the day
+  count it names first, or say in the report what was left out.
+- **Exit 1** means the scan failed; the error is on stderr or on stdout as
+  `{"error": ...}`. Report it and stop; don't run `commit-scan`.
 
 ## Reading a transcript
 
@@ -292,13 +293,18 @@ memory, not tracked work.
 
   Both standing targets are public, so a finding from a private project needs
   the extra approval described under **Visibility**.
-- **How** — write the body to a file in `~/.claude/skill-learnings/drafts/`, or
-  pipe it on stdin (`--body-file -`); a body file anywhere else is refused. (If
-  `HINDSIGHT_HOME` is set, it replaces `~/.claude/skill-learnings`.)
+- **How** — write the body to a file in `~/.claude/skill-learnings/drafts/`
+  (`mkdir -p` it first; the script doesn't), or pipe it on stdin with
+  `--body-file -`. A body file anywhere else is refused. If `HINDSIGHT_HOME` is
+  set, it replaces `~/.claude/skill-learnings`.
 
   ```
-  python3 <skill-dir>/hindsight.py gh-issue --title "<finding title>" --body-file ~/.claude/skill-learnings/drafts/<slug>.md
+  python3 <skill-dir>/hindsight.py gh-issue --title='<finding title>' --body-file ~/.claude/skill-learnings/drafts/<slug>.md
   ```
+
+  Keep the single quotes (write `'` as `'\''`): in double quotes the shell would
+  run backticks or `$(...)` from the title. Keep the `=`: without it, a title
+  starting with `--` can be rejected.
 
   Without `--yes` this is a **read-only preview**. It prefixes the title with
   `[hindsight] `, redacts title and body, and **dedups by exact title**: an
@@ -315,13 +321,14 @@ memory, not tracked work.
   - **Interactive run** — preview every candidate first, then show the user the
     drafts (title, target repo and its visibility, the redacted body) and ask
     which to file (AskUserQuestion, multi-select). Re-run `gh-issue … --yes`
-    **only** for the ones they pick. Declined drafts stay in the report as
-    `Issue: proposed (not filed)`; don't mark their candidate `--filed`.
+    **only** for the ones they pick. Mark the ones they turn down
+    `Issue: declined` in the report and don't offer them again; don't mark
+    their candidate `--filed`.
   - **Unattended run** (launchd/nightly, nobody to ask) — **never pass `--yes`**
     unless the environment has `HINDSIGHT_AUTO_FILE=1`, the user's explicit
     opt-in to unattended filing. Without it, leave every draft in the report as
     `Issue: proposed (not filed)` with its target repo, full title and redacted
-    body, so the user can file it on their next interactive run.
+    body, so the next interactive run can offer it (Run-it step 4).
 - **Visibility** — when the target repo is more visible than the repo being
   scanned (private < internal < public), the preview has
   `"needs_allow_public": true` and `--yes` alone files nothing and returns
@@ -367,9 +374,11 @@ python3 <skill-dir>/hindsight.py candidate --key <slug> --session <session-id> [
   It's true only after **≥ 3 distinct sessions** and **≥ 3 days** since first
   noticed. If `ready` is false, leave it in the report/MEMORY with its current
   count ("seen in 2 sessions over 6 days") and file nothing.
-- **When `ready` is true**, draft the issue (with the speckit routing rule above);
-  once it is actually filed (approved, `--yes`), call `python3 <skill-dir>/hindsight.py candidate --key <slug> --filed` so it isn't re-filed on
-  later runs. Span is measured from when hindsight first noticed it, so nothing
+- **When `ready` is true**, draft the issue, following the routing rules
+  under **Where**. Once it is filed (approved, `--yes`), or if the preview returns
+  `"existing": true`, call
+  `python3 <skill-dir>/hindsight.py candidate --key <slug> --filed` so it isn't
+  drafted again on later runs. Span is measured from when hindsight first noticed it, so nothing
   is ever ready on its first sighting — that's the point.
 
 Unfiled candidates that go 45 days without a sighting drop out of the ledger.
@@ -400,7 +409,7 @@ Both the report entries and the MEMORY.md prepends use this shape:
 - Observation: [what you noticed]
 - Action: [what to do or avoid going forward]
 - Confidence: [high / medium / low]
-- Issue: [#123 or the issue URL if filed; "proposed (not filed)" if drafted]
+- Issue: [#123 or the issue URL if filed; "proposed (not filed)" if drafted; "declined" if the user said no]
 ```
 
 Keep the first line in exactly that form, alone on its line: `prune` and
@@ -409,8 +418,9 @@ of the entry above them.
 
 The `Issue:` line appears only on the four actionable categories (Skill
 Improvements, Potential Skills, Script Extractions, Parallelization
-Opportunities), carrying the number/URL returned by `gh-issue`, or `proposed
-(not filed)` for a draft awaiting approval. Memory-only entries omit it.
+Opportunities), carrying the number/URL returned by `gh-issue`, `proposed
+(not filed)` for a draft awaiting approval, or `declined` for one the user turned
+down. Memory-only entries omit it.
 
 `Confidence` reflects how sure you are the learning generalizes — a one-off you
 suspect matters is `low`; a pattern seen three times is `high`.
@@ -418,9 +428,9 @@ suspect matters is `low`; a pattern seen three times is `high`.
 ## Run it
 
 1. `python3 <skill-dir>/hindsight.py new-transcripts` → transcript paths to read
-   (the last 3 days at most; pass a day count to widen). Check stderr: rerun
-   wider if it says transcripts were left out, and **if it exits 1, report the
-   error and stop here** (see **Scope of the scan**).
+   (the last 3 days at most; pass a day count to widen). If stderr says
+   transcripts were left out, rerun with the day count it names. **If it exits 1,
+   report the error and stop here** (see **Scope of the scan**).
 2. Read them in ranges (see **Reading a transcript**); extract per the categories
    above, applying "Be specific" and "Do not add." Prefer evidence you can point
    to.
@@ -428,15 +438,15 @@ suspect matters is `low`; a pattern seen three times is `high`.
    the **exact** path from `python3 <skill-dir>/hindsight.py report-path <date>`
    (a real `YYYY-MM-DD` date; the command creates the dir), one section per
    non-empty category, entries in the format above. Non-negotiable rules:
-   - **Every run produces an entry.** Even when a report already exists nearby or
+   - **Every completed scan produces an entry.** Even when a report already exists nearby or
      every category is empty, still write it. An empty-but-dated report is the
      proof the scan ran and what it covered.
    - **Use the canonical filename verbatim — no suffixes.** Write to
      `report-<date>.md` exactly as `report-path` returns it; never add a
      `-<label>` suffix (`report-<date>-leaddrop-review.md` fragments the day's
      record across files). One canonical file per date.
-   - **If that file already exists, append** a new dated, labeled section to it
-     (e.g. `## Run <time> — <repo>`) rather than overwriting or forking a new
+   - **Put each run in its own labeled section**, `## Run <time> — <repo>`. If the
+     file already exists, append to it rather than overwriting or forking a new
      file — so the day's runs, across all repos, accumulate in one place.
 4. **Draft, then file approved issues** per the two tiers and the **Approval**
    rule in **Filing issues**, after checking each candidate finding still holds
@@ -446,15 +456,20 @@ suspect matters is `low`; a pattern seen three times is `high`.
      Opportunities** first record a sighting with
      `python3 <skill-dir>/hindsight.py candidate --key <slug> --session <id>` and
      are drafted **only if** it reports `ready` (≥3 sessions, ≥3 days); once
-     filed, mark it `--filed`. Otherwise leave it in the report with its running
-     count.
+     filed, or if the preview returns `"existing": true`, mark it `--filed`.
+     Otherwise leave it in the report with its running count.
+   - **Interactive runs also pick up earlier drafts.** Search the reports dir
+     (`report-path` with no date prints it) for `Issue: proposed (not filed)` in
+     this repo's sections. Check that each still holds at HEAD, offer them along
+     with the new ones, and update the original `Issue:` line with the outcome.
 
-   Preview each draft with `gh-issue`, adding `--repo imosquera/speckit-squads`
+   Preview each draft with `gh-issue` (exact form under **How**), adding `--repo imosquera/speckit-squads`
    for a speckit finding or `--repo imosquera/hindsight` for one about
    hindsight. Get approval (interactive) or check `HINDSIGHT_AUTO_FILE=1`
    (unattended), then repeat the call with `--yes` for each approved draft, plus
    `--allow-public` only where **Visibility** permits it. Add the `Issue:` line
-   to that entry in the report (number/URL, or `proposed (not filed)`). On
+   to that entry in the report (number/URL, `proposed (not filed)` or `declined`);
+   an unattended run also records the target repo, full title and redacted body. On
    `{"error": …}` or `{"blocked": …}`, note it in the report and carry on.
 5. **Prepend** the durable, project-specific learnings to the top of the
    canonical MEMORY.md — get its path from `python3 <skill-dir>/hindsight.py memory-path`, which
@@ -478,7 +493,10 @@ suspect matters is `low`; a pattern seen three times is `high`.
    (If a learning warrants its own memory file per the memory system's frontmatter
    format, create it in that same memory dir and add the one-line index pointer
    instead.) When prepending, insert **directly after `<!-- hindsight:start -->`**
-   so newest stays on top and the fenced region stays intact.
+   so newest stays on top and the fenced region stays intact. If MEMORY.md or its
+   directory doesn't exist, create it. If the markers are missing, add
+   `<!-- hindsight:start -->` and `<!-- hindsight:end -->`, each on its own line,
+   above the existing pointers; without them `prune` does nothing.
 6. `python3 <skill-dir>/hindsight.py prune` — archive the oldest fenced entries to
    `MEMORY.archive.md` if MEMORY.md has grown past the byte cap (~6 KB). Safe to
    run every time; it's a no-op when under budget.
@@ -505,8 +523,9 @@ project drifts more than a day without a scan.
 
 **Nightly cross-project run.** hindsight stays per-project scoped so learnings
 never bleed between repos — the nightly job just runs that scoped flow once per
-project. `python3 <skill-dir>/hindsight.py list-projects` prints every git-repo root with transcript
-activity in the window (recovered from each transcript's `cwd`, so the lossy
+project. `python3 <skill-dir>/hindsight.py list-projects` prints every git-repo root with a
+transcript modified in the last 3 days (pass a day count to change that) or since
+that repo's own last scan (recovered from each transcript's `cwd`, so the lossy
 `~/.claude/projects` encoding isn't a problem). The driver iterates those roots,
 and **for each** cds into the root and runs the full flow in **Run it**. Because
 each repo is handled in its own working dir, issues default to the correct
@@ -516,15 +535,16 @@ watermark alone, and move on to the next.
 The per-project prompt is roughly: "Run hindsight over this repo's transcripts
 since the last scan. If new-transcripts exits with an error, report it and stop
 without running commit-scan; if it warns that transcripts were left out, rerun
-it with a larger day count. Write the report and prepend durable learnings to
+it with the day count it names. Write the report and prepend durable learnings to
 MEMORY.md; draft GitHub issues for Skill Improvements, Potential Skills, Script
-Extractions, and Parallelization Opportunities into the report. Run commit-scan
+Extractions, and Parallelization Opportunities into the report, each with its
+target repo, full title and redacted body. Run commit-scan
 only if every write succeeded. Then summarize patterns, any warnings, every
 issue filed (with its repo), and the proposed issues." The nightly wrapper runs
 that prompt once per root from `list-projects`.
 
-Unattended runs don't file: the drafts wait in the report for an interactive run
-to approve. To let the nightly job file without asking, set
+Unattended runs don't file: the drafts wait in the report until the next
+interactive run in that repo offers them (Run-it step 4). To let the nightly job file without asking, set
 `HINDSIGHT_AUTO_FILE=1` in the launchd job's environment — an explicit opt-in,
 off by default. Even then, a finding bound for a repo more visible than the
 scanned one stays a draft.

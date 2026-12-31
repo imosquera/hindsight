@@ -43,7 +43,8 @@ It's split into a deterministic half and a judgment half:
   `<repo>.worktrees/*` and `.claude/worktrees/*` dirs), filtering out subagent
   noise (`*/subagents/*.jsonl`), limiting the lookback window (3 days unless you
   pass a day count), rolling the per-repo watermark (`state.json`) that tracks
-  what's already been scanned, redacting and filing issues, and pruning `MEMORY.md` once it crosses a ~6 KB byte cap.
+  what's already been scanned, redacting and filing issues, and pruning
+  `MEMORY.md` once it crosses a ~6 KB byte cap.
 - **The model** does the part that isn't mechanical: reading the transcripts
   and deciding what's actually durable and project-specific, sorted into
   Decisions, Learnings/Inefficiencies, Open Tasks, References, and
@@ -51,7 +52,7 @@ It's split into a deterministic half and a judgment half:
   (Potential Skills, Script Extractions, Skill Improvements, Parallelization
   Opportunities).
 
-Every run writes a dated `report-<date>.md` — the full, append-only historical
+Every completed scan writes a dated `report-<date>.md` — the full, append-only historical
 record — to `~/.claude/skill-learnings/reports/`. Set `HINDSIGHT_REPORT_DIR` to
 keep reports somewhere else. Durable, deduped learnings are also prepended to your
 project's `MEMORY.md` inside a fenced `<!-- hindsight:start -->` /
@@ -67,13 +68,15 @@ drafts, state and memory files.
 
 For actionable findings it drafts GitHub issues, but **files nothing without
 approval**: in an interactive session it asks you which drafts to file; in an
-unattended (scheduled) run it leaves them in the report as proposed. To let a
+unattended (scheduled) run it leaves them in the report as proposed, and your
+next interactive run in that repo offers them. To let a
 scheduled run file issues on its own, set `HINDSIGHT_AUTO_FILE=1` in that job's
 environment.
 
 Issues go to the current repo, except that findings about speckit go to
 `imosquera/speckit-squads` and findings about hindsight to
-`imosquera/hindsight`, both public. Secrets, emails, home paths and session IDs
-are redacted from every draft. If the target is more visible than the repo being
+`imosquera/hindsight`, both public. Recognizable secrets, emails, home paths
+and session IDs are redacted from every draft, but customer and project names are
+not, so read a draft before approving it. If the target is more visible than the repo being
 scanned, filing needs your approval of that specific draft; a scheduled run
 never does it, even with `HINDSIGHT_AUTO_FILE=1`.

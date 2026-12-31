@@ -18,9 +18,10 @@ STATE = HOME / "state.json"
 REPORT_DIR = Path(os.environ.get("HINDSIGHT_REPORT_DIR") or HOME / "reports")
 DEFAULT_FIRST_RUN_DAYS = 3  # first run has no watermark; don't drown in months of history
 # Suggesting a new skill OR a skill change is cheap to over-do and annoying to
-# get wrong, so both Potential Skills and Skill Improvements must recur across
-# many sessions AND persist over several days before earning an issue. Only Script
-# Extractions (one concrete deterministic step) skip this gate.
+# get wrong, so Potential Skills, Skill Improvements and Parallelization
+# Opportunities must recur across many sessions AND persist over several days
+# before earning an issue. Only Script Extractions (one concrete deterministic
+# step) skip this gate.
 MIN_CANDIDATE_SESSIONS = 3   # distinct sessions the pattern showed up in
 MIN_CANDIDATE_SPAN_DAYS = 3  # elapsed time since hindsight first noticed it
 CANDIDATE_STALE_DAYS = 45    # drop unfiled candidates that stop recurring
