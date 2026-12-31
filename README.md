@@ -40,10 +40,10 @@ It's split into a deterministic half and a judgment half:
 
 - **`hindsight.py`** handles everything that must be reliable and repeatable:
   finding new transcripts, scoping them to the current repo (plus its
-  `<repo>.worktrees/*` dirs), filtering out subagent noise
-  (`*/subagents/*.jsonl`), capping the lookback window (3 days, even on first
-  run), rolling the watermark (`state.json`) that tracks what's already been
-  scanned, and pruning `MEMORY.md` once it crosses a ~6 KB byte cap.
+  `<repo>.worktrees/*` and `.claude/worktrees/*` dirs), filtering out subagent
+  noise (`*/subagents/*.jsonl`), limiting the lookback window (3 days unless you
+  pass a day count), rolling the per-repo watermark (`state.json`) that tracks
+  what's already been scanned, redacting and filing issues, and pruning `MEMORY.md` once it crosses a ~6 KB byte cap.
 - **The model** does the part that isn't mechanical: reading the transcripts
   and deciding what's actually durable and project-specific, sorted into
   Decisions, Learnings/Inefficiencies, Open Tasks, References, and
@@ -51,21 +51,29 @@ It's split into a deterministic half and a judgment half:
   (Potential Skills, Script Extractions, Skill Improvements, Parallelization
   Opportunities).
 
-Every run writes a dated `reports/report-<date>.md` — the full, append-only
-historical record. Durable, deduped learnings are also prepended to your
+Every run writes a dated `report-<date>.md` — the full, append-only historical
+record — to `~/.claude/skill-learnings/reports/`. Set `HINDSIGHT_REPORT_DIR` to
+keep reports somewhere else. Durable, deduped learnings are also prepended to your
 project's `MEMORY.md` inside a fenced `<!-- hindsight:start -->` /
 `<!-- hindsight:end -->` region, so they're loaded into context automatically
 in future sessions; the curated links below that region are left untouched.
 Dedup runs against both `MEMORY.md` and `MEMORY.archive.md` (where pruned
 entries land) so nothing gets re-added after it's aged out.
 
-hindsight is intentionally **read-only with respect to other skills**: it
-recommends changes (which skill, what to fix, why) but never edits them —
-that's a job for `skill-creator`. Locally it only writes its own report and
-memory files.
+hindsight is intentionally **read-only with respect to skills**, its own files
+included: it recommends changes (which skill, what to fix, why) but never edits them —
+that's a job for `skill-creator`. Locally it only writes its reports, issue
+drafts, state and memory files.
 
 For actionable findings it drafts GitHub issues, but **files nothing without
 approval**: in an interactive session it asks you which drafts to file; in an
 unattended (scheduled) run it leaves them in the report as proposed. To let a
 scheduled run file issues on its own, set `HINDSIGHT_AUTO_FILE=1` in that job's
 environment.
+
+Issues go to the current repo, except that findings about speckit go to
+`imosquera/speckit-squads` and findings about hindsight to
+`imosquera/hindsight`, both public. Secrets, emails, home paths and session IDs
+are redacted from every draft. If the target is more visible than the repo being
+scanned, filing needs your approval of that specific draft; a scheduled run
+never does it, even with `HINDSIGHT_AUTO_FILE=1`.
