@@ -31,7 +31,10 @@ class RedactTest(unittest.TestCase):
                     "sk-" + "ant-api03-" + R + "_-x", "sk-" + "proj-" + R, "sk-" + R, "xo" + "xb-123456-" + R,
                     "xa" + "pp-1-" + R, "AI" + "za" + R, "ya" + "29." + R, "np" + "m_" + R,
                     "ey" + "J" + R + ".ey" + "J" + R + "." + R, "sk" + "_live_" + R,
-                    "hooks.slack.com/" + "services/T0/B0/" + R):
+                    "hooks.slack.com/" + "services/T0/B0/" + R,
+                    "S" + "G." + R + "." + R, "hv" + "s." + R, "dckr" + "_pat_" + R, "dop" + "_v1_" + R, "shp" + "at_" + R,
+                    "ATA" + "TT3x" + R, "lin" + "_api_" + R, "nt" + "n_" + R, "sb" + "p_" + R, "sntr" + "ys_" + R,
+                    "tsk" + "ey-auth-" + R, "AGE-SECRET" + "-KEY-1" + R.upper()):
             for wrap in ("saw %s in the log", "`%s`", '{"out": "line\\n%s\\n"}', "x%%3D%s", "(%s)"):
                 self.check(wrap % tok, tok, R)
 
@@ -57,12 +60,20 @@ class RedactTest(unittest.TestCase):
                   'password="a\\"hunter2"', 'password: "cut hunter2', "`token`: `hunter2`", "client_secret => 'hunter2'",
                   '"accessToken":"hunter2"', "db.password=hunter2", "PASSWORD=a,hunter2", "API key: hunter2", "the password is hunter2", "<password>hunter2</password>", "max_tokens=5 token=hunter2"):
             self.check(t, "hunter2")
+        for t in ("API key `%s`", "the API key (%s) was", "token `%s` was printed", "| `API_KEY` | `%s` |",
+                  "aws configure set aws_secret_access_key %s", "OPENAI_API_KEY\n%s"):
+            self.check(t % R, R)
+        for t in ("password `hunter2x`", "| password | hunter2x |", "password:\nhunter2x", "Password: |\n  hunter2x\n",
+                  "curl -u admin:hunter2x https://h", "sshpass -p hunter2x ssh h", "mysql -uroot -phunter2x"):
+            self.check(t, "hunter2x")
         self.check("db:\n  password: correcthorse\n", "correcthorse")
         self.assertEqual(h._redact('"token": "abc", "user": "bob"'), ('"token": "[REDACTED]", "user": "bob"', 1))
 
     def test_personal_data(self):
         self.assertEqual(self.check("cat /Users/someone/Code/x"), "cat ~/Code/x")
         self.assertEqual(self.check('"\\n/Users/other/x"'), '"\\n~/x"')
+        self.assertEqual(self.check("vscode-remote/Users/someone/x"), "vscode-remote~/x")
+        self.assertEqual(self.check("file:///Users/other/x"), "file://~/x")
         self.assertEqual(self.check("in /home/bob/x"), "in ~/x")
         self.assertEqual(self.check("~/.claude/projects/-Users-someone-Code-x"), "~/.claude/projects/~-Code-x")
         self.check("C:\\Users\\bob\\x", "bob")
@@ -79,15 +90,20 @@ class RedactTest(unittest.TestCase):
                   "auth/token.py:42 calls the tokenizer: fast path", "export TOKEN=$TOKEN", "token = None",
                   "Use bearer authentication; the task-management-Something skill", "keyboard: qwerty, cache_key: abc",
                   "GET https://example.com/home/page", "the --token flag", "The token is read-only, the secret is in the vault", "https://x.dev/<token>/foo",
-                  "", "2026-07-01 09:30:00"):
+                  "", "2026-07-01 09:30:00",
+                  'token = os.environ["GITHUB_TOKEN"]', "const token = await getToken();", "`token = get_token()`",
+                  "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", "password=args.password", "password: string;",
+                  "secrets: inherit", "Authorization: header is missing", "https://example.com/Users/list",
+                  "| tokens | 12000 |", "Rotate the token:\n1. Open settings"):
             with self.subTest(t):
                 self.assertEqual(h._redact(t), (t, 0))
 
     def test_large_input_is_fast(self):
         start = time.time()
-        for unit in ("a", "a.", "\\", "token", "key=", "sk-", "eyJ", "http://a:", "a@", "-", '"password": "', "cookie: a", " "):
+        for unit in ("a", "a.", "\\", "token", "key=", "sk-", "eyJ", "http://a:", "a@", "-", '"password": "', "cookie: a", " ",
+                     "://", "://a", "://a:", "://a:b/", "cookie:", "token ", "token|", "token: a ", "curl ", "mysql -"):
             h._redact(unit * (60000 // len(unit)))
-        self.assertLess(time.time() - start, 20)
+        self.assertLess(time.time() - start, 3)
 
 
 class GhIssueTest(unittest.TestCase):
@@ -142,6 +158,11 @@ class GhIssueTest(unittest.TestCase):
         self.assertNotIn("needs_allow_public", r)
         self.assertEqual(self.writes(), [])
         self.assertNotIn("example.com", json.dumps(self.calls), "raw title reached gh")
+
+    def test_title_is_redacted_after_collapsing(self):
+        title = self.gh("--title", "leak password:\nhunter2x")["title"]
+        self.assertEqual(title, "[hindsight] leak password: [REDACTED]")
+        self.assertEqual(self.gh("--title", title)["title"], title)
 
     def test_filed_text_is_redacted(self):
         self.body.write_text("PASSWORD=hunter2")

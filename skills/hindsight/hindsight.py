@@ -371,11 +371,22 @@ _HEADER_RULES = [(re.compile(rx), rep) for rx, rep in (
     (r"(?s)-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
      r".*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)", REDACTED),
     (r"(?<=://)(?!(?:git|\[REDACTED\])@)(?:[^\s/?#\"'<>`]*@"
-     r"|[^\s/:@\"'<>`]*:(?!\d+/)[^\s\"'<>`]*?@)", REDACTED + "@"),
+     r"|[^\s/:@\"'<>`]*:(?!\d+/)(?:(?!://)[^\s\"'<>`])*?@)", REDACTED + "@"),
     (r"(?i)(authorization[\"'`\\*]*[ \t]*[:=]\**[ \t]*[\"'`\\]*)(?!(?:[\w-]+[ \t]+)?\[REDACTED\])"
+     r"(?![a-z]+[ \t]+(?:is|are|was|must|should|not|and|or|for|to|in|has)\b)"            # prose
      r"(?:[A-Za-z][\w-]*[ \t]+)?[^\s\"'`\\]+", r"\1" + REDACTED),
-    (r"(?i)(\b(?:set-)?cookie[\"'`\\*]*[ \t]*:\**[ \t]*[\"'`\\]*)[^\s=\"'`]+=[^\r\n\"'`]*", r"\1" + REDACTED),
+    (r"(?i)(\b(?:set-)?cookie[\"'`\\*]*[ \t]*:\**[ \t]*[\"'`\\]*)[^\s=\"'`]{1,256}=[^\r\n\"'`]*", r"\1" + REDACTED),
     (r"(?i)\b((?:bearer|basic)[ \t]+)(?=[^\s\"'`]*\d|[^\s\"'`]{20})[A-Za-z0-9._~+/=-]{8,}", r"\1" + REDACTED),
+    (r"(\bcurl\b[^\n|;]{0,300}?[ ](?:-u|--user)[ =]*[\"']?[^\s:\"']+:|(?:\bsshpass|\bmysql\w*|\bdocker login)\b"
+     r"[^\n|;]{0,300}?[ ]-p[ ]?[\"']?)(?!\[REDACTED\]|\$[A-Z{])[^\s\"'`]+", r"\1" + REDACTED),
+    # A secret-ish name with no = or colon before the value: API key `x`, | password | x |,
+    # or a value on the next line. Needs a digit, plus quoting, a table cell or length.
+    (r"(?i)((?<![\w.-])[\w.-]*?(?:secret|token(?!i[sz]|s)|passw(?:or)?d|passphrase|pwd|credential"
+     r"|(?:api|access|private)[ -]key|_key)\w{0,40}[\"'`\\*]*"
+     r"(?::[ \t]*(?:[|>][-+]?)?[ \t]*\r?\n[ \t]*(?=\S{6,}[ \t]*(?:[\r\n]|\Z))"
+     r"|[ \t]*\|[ \t*`]*(?=[^\s|`]{4,}[ \t*`]*\|)|[ \t]+[\"'`(](?=[^\s\"'`)]{6,}[\"'`)])"
+     r"|(?:[ \t]+|\r?\n[ \t]*)\(?(?!\S*(?:://|\.[a-z]{1,4}\b))(?=[^\s|\"'`<>()]{16})))"
+     r"(?=[^\s|\"'`<>()]*\d)[^\s|\"'`<>()]+", r"\1" + REDACTED),
 )]
 _TOKEN_RULES = [(re.compile(rx), rep) for rx, rep in (
     (r"gh[pousr]_[A-Za-z0-9_.-]{16,}|github_pat_\w{16,}|glpat-[\w-]{16,}", REDACTED),
@@ -387,11 +398,13 @@ _TOKEN_RULES = [(re.compile(rx), rep) for rx, rep in (
      r"|discord(?:app)?\.com/api/webhooks/[\w/-]+", REDACTED),
     (r"AIza[\w-]{30,}|ya29\.[\w.-]{16,}|GOCSPX-[\w-]{16,}|1//0[\w-]{20,}", REDACTED),  # Google
     (r"npm_[A-Za-z0-9]{30,}|pypi-[\w-]{30,}|" + _START + r"hf_[A-Za-z0-9]{30,}", REDACTED),
+    (_START + r"(?:SG\.[\w-]{16,}\.|hvs\.|dckr_pat_|dop_v1_|shpat_|ATATT3x|lin_api_|ntn_|sbp_|sntrys_|tskey-"
+     r"|AGE-SECRET-KEY-1)[\w.=+/-]{16,}", REDACTED),
     (r"eyJ[\w-]{16,}(?:\.[\w-]*)*", REDACTED),                                # JWT
     (r"(?<![\w.+%-])(?!git@)[\w.+%-]+(?:@|%40)(?!\dx\.)(?:[\w-]+\.)+[A-Za-z]{2,}", REDACTED),  # email
     # Home paths, plus their dash-encoded form in ~/.claude/projects dir names.
-    (r"/Users/(?!Shared\b)[^/\s\"'`<>|:;,)\]}*\\]+", "~"),
-    (r"(?:(?<![\w.-])|(?<=\\[nrt]))/home/[^/\s\"'`<>|:;,)\]}*\\]+", "~"),
+    (r"(?:(?<![\w.-])|(?<=\\[nrt])|(?<=/Data)|(?<=-[A-Z]))/(?:Users|home)/(?!Shared\b)"
+     r"[^/\s\"'`<>|:;,)\]}*\\]+", "~"),
     (r"(?i)\b[A-Z]:\\{1,2}Users\\{1,2}[^\\/\s\"'`<>|:;,]+", "~"),
     (r"(?<!\w)-(?:Users|home)-[^-/\s\"'`]+", "~"),
     (r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\bsession_[a-z0-9]{20,}", REDACTED),
@@ -417,7 +430,11 @@ def _redact_assign(m):
     val = m["quoted"] if m["quoted"] is not None else m["cut"] or m["bare"]
     core = val.rstrip(".,;)")
     if core in ("", REDACTED) or re.fullmatch(
-            r"(?i:true|false|null|none|nil|undefined)|\$\{?[A-Z_][A-Z0-9_]*\}?|<[^<>]*>|[\[{(]+", core):
+            r"(?i:true|false|null|none|nil|undefined|await|inherit|string|str)|\$\{\{(?:secrets\.\w+\}\})?|\$\{?[A-Z_][A-Z0-9_]*\}?|<[^<>]*>|[\[{(]+", core):
+        return None
+    # Clear code: os.environ["X"], getToken(), args.password.
+    if m["bare"] and re.fullmatch(r"[A-Za-z_]+(?:\.[A-Za-z_]+)*(?:\([A-Za-z_.]*\)|[(\[])[.,;)]*"
+                                  r"|(?i:[a-z_]+\.(?:[a-z_]+\.)*[a-z_]*(?:key|token|secret|password))[.,;)]*", val):
         return None
     # Counts ("max_tokens: 4096", "pass: 12") and file:line references aren't secrets.
     if re.search(r"(?i)(?:token|secret|password|credential|key)s$|max.?token|^pass$"
@@ -430,7 +447,7 @@ def _redact_assign(m):
                      r"|(?:api|access|private|signing|encryption|master|account)[_. -]?key", key) \
             and not re.search(r"(?:^|_)KEY\d*$", key):
         # Any other name with "key" in it is usually harmless (cache_key, keyboard).
-        if not (re.search(r"(?i)key$", key) and len(core) >= 12 and re.search(r"\d", core)):
+        if not (re.search(r"(?i)key$", key) and len(core) >= 12 and re.search(r"\d", core) or len(core) > 500):
             return None
     if m["bare"] and (sep or ":").lower() in (":", "is", ">"):
         # "Token: refresh it" is prose; "password: hunter2" isn't. A lone word counts
@@ -464,7 +481,8 @@ def _redact(text):
     text = out + text[pos:]
     home = str(Path.home())                       # may be somewhere unusual, e.g. /root
     if len(home) > 1:
-        apply([(re.compile(r"(?i)(?<![\w.-])" + re.escape(home) + r"(?![\w-])"), "~"),
+        start = r"(?i)" if home.count("/") > 1 else r"(?i)(?<![\w.-])"    # don't hit "x/root"
+        apply([(re.compile(start + re.escape(home) + r"(?![\w-])"), "~"),
                (re.compile(r"(?<!\w)" + re.escape(re.sub(r"[^A-Za-z0-9]", "-", home)) + r"(?![A-Za-z0-9])"), "~")])
     apply(_TOKEN_RULES)
     return text, count
@@ -538,8 +556,7 @@ def cmd_gh_issue(title, body_file=None, repo=None, yes=False, allow_public=False
     Fails soft: if gh is missing/unauthed, there's no remote, or a lookup fails,
     prints {"error": ...} with rc=0-ish semantics so an unattended run logs and
     moves on rather than aborting the whole scan. Nothing is filed then."""
-    title, in_title = _redact(title)
-    title = _issue_title(title)
+    title, in_title = _redact(_issue_title(title))    # collapse first: a value may follow a newline
     try:
         body, in_body = _redact(_read_body(body_file))
     except (OSError, ValueError, RuntimeError):   # RuntimeError: symlink loop on 3.9
