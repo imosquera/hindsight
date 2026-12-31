@@ -184,8 +184,11 @@ def cmd_report_path(date=None):
     print(REPORT_DIR / f"report-{date}.md" if date else REPORT_DIR)
 
 # An entry header is a whole line `**YYYY-MM-DD — Title**` (em dash, en dash or
-# hyphen). Other bold lines (`**Why**`, `**Note:** ...`) are entry body.
-ENTRY_HEADER = re.compile(r"^\*\*\d{4}-\d{2}-\d{2}[ \t]*[—–-][ \t]*((?:(?!\*\*).)+)\*\*[ \t\r]*$", re.M)
+# hyphen). Other bold lines (`**Why**`, `**Note:** ...`) are entry body. A title
+# may hold `**` only inside backticks (`**kwargs`, `src/**`).
+ENTRY_HEADER = re.compile(
+    r"^\*\*\d{4}-\d{2}-\d{2}[ \t]*[—–-][ \t]*"
+    r"((?:`[^`\n]*`|[^`*\n]|\*(?!\*)|`(?![^`\n]*`))+)\*\*[ \t\r]*$", re.M)
 POINTER = re.compile(r"^[ \t]*[-*][ \t]+\[((?:(?!\]\().)+)\]\([^)\n]*\.md[^)\n]*\)", re.M)
 
 def _entry_titles(path):
@@ -513,6 +516,8 @@ def _nonempty(s):
 _nonempty.__name__ = "non-empty value"
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):      # titles aren't ASCII; the locale may not be UTF-8
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     p = _Parser(prog="hindsight.py", allow_abbrev=False)
     sub = p.add_subparsers(dest="cmd", required=True)
     def cmd(name, fn):

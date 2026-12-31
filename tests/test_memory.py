@@ -1,5 +1,5 @@
 """MEMORY.md pruning and dedup titles. Run: python3 -m unittest discover tests"""
-import contextlib, io, json, sys, tempfile, unittest
+import contextlib, io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "hindsight"))
@@ -93,6 +93,21 @@ class MemoryTest(unittest.TestCase):
         for text in ("", "name: x\n", "---\nname: x\n"):
             (self.mem.parent / "fact.md").write_text(text, encoding="utf-8")
             self.assertEqual(self.titles(), [])
+
+    def test_header_title_may_hold_stars_in_backticks(self):
+        self.write(f"\n**2026-07-04 — Forward `**kwargs`**\n- x\n\n{MID}\n"
+                   "**2026-07-01 — not** a header **here**\n")
+        self.assertEqual(self.titles(), ["forward `**kwargs`", "middle"])
+        self.assertEqual(self.prune(1)["archived"], 1)
+
+    def test_titles_print_under_a_non_utf8_locale(self):
+        home = self.mem.parent.resolve()
+        mem = home / ".claude" / "projects" / h._encode(home) / "memory" / "MEMORY.md"
+        mem.parent.mkdir(parents=True)
+        mem.write_text("**2026-07-01 — A → B**\n", encoding="utf-8")
+        r = subprocess.run([sys.executable, h.__file__, "memory-titles"], cwd=home, stdout=subprocess.PIPE,
+                           env={**os.environ, "HOME": str(home), "PYTHONIOENCODING": "latin-1"})
+        self.assertEqual((r.returncode, r.stdout.decode("utf-8")), (0, "a → b\n"))
 
 
 if __name__ == "__main__":
