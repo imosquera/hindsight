@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """hindsight bookkeeping — the deterministic parts that must be reliable when
 run unattended. Everything that requires judgment (reading transcripts,
-deciding what's a learning) is the model's job. This only answers "which
-transcripts are new?" and rolls the watermark.
+deciding what's a learning) is the model's job. This lists new transcripts,
+rolls the per-repo watermark, keeps the candidate ledger, redacts and files
+issues, and prunes MEMORY.md.
 
-ponytail: two ops + a watermark file. No ledger, no DB — the report is the
-artifact and MEMORY.md is the durable store, so there's nothing to track here.
+ponytail: one script, no DB. state.json holds the watermarks and the ledger; the
+report is the artifact and MEMORY.md is the durable store.
 """
 import argparse, contextlib, fcntl, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -17,9 +18,10 @@ STATE = HOME / "state.json"
 REPORT_DIR = Path(os.environ.get("HINDSIGHT_REPORT_DIR") or HOME / "reports")
 DEFAULT_FIRST_RUN_DAYS = 3  # first run has no watermark; don't drown in months of history
 # Suggesting a new skill OR a skill change is cheap to over-do and annoying to
-# get wrong, so both Potential Skills and Skill Improvements must recur across
-# many sessions AND persist over several days before earning an issue. Only Script
-# Extractions (one concrete deterministic step) skip this gate.
+# get wrong, so Potential Skills, Skill Improvements and Parallelization
+# Opportunities must recur across many sessions AND persist over several days
+# before earning an issue. Only Script Extractions (one concrete deterministic
+# step) skip this gate.
 MIN_CANDIDATE_SESSIONS = 3   # distinct sessions the pattern showed up in
 MIN_CANDIDATE_SPAN_DAYS = 3  # elapsed time since hindsight first noticed it
 CANDIDATE_STALE_DAYS = 45    # drop unfiled candidates that stop recurring
@@ -178,9 +180,10 @@ def cmd_memory_path():
     print(_memory_path())
 
 def cmd_candidate(key, sessions=(), filed=False):
-    """Longevity gate for the two *suggestion* categories — **Potential Skills**
-    (propose a NEW skill) and **Skill Improvements** (change an existing skill).
-    Both are cheap to over-suggest and annoying to get wrong, so neither earns a
+    """Longevity gate for the three *suggestion* categories — **Potential Skills**
+    (propose a NEW skill), **Skill Improvements** (change an existing skill) and
+    **Parallelization Opportunities** (fan serial work out to subagents). All are
+    cheap to over-suggest and annoying to get wrong, so none earns a
     GitHub issue until the pattern has recurred across MIN_CANDIDATE_SESSIONS
     distinct sessions AND persisted MIN_CANDIDATE_SPAN_DAYS. (Script Extractions
     point at one concrete deterministic step and skip this gate.)
@@ -189,11 +192,13 @@ def cmd_candidate(key, sessions=(), filed=False):
       candidate --key <slug> [--session <id>]...   record sighting(s)
       candidate --key <slug> --filed               mark it filed (stop prompting)
 
-    `--key` is a stable slug the model picks — namespace it by kind so the two
+    `key` is a stable slug the model picks — namespace it by kind so the
     categories never collide: `skill:<name>` for a proposed skill,
-    `improve:<skill>` for an improvement (e.g. `skill:domain-availability`,
-    `improve:ads-audit`). The same idea must reuse the same key across runs for
-    counts to accrue. Prints JSON with {sessions, span_days, ready, filed}. Only
+    `improve:<skill>` for an improvement, `parallelize:<skill>` for a
+    serial-to-parallel restructuring (e.g. `skill:domain-availability`,
+    `improve:ads-audit`). `sessions` are the session IDs it was seen in; `filed`
+    marks it filed instead of recording a sighting. The same idea must reuse the
+    same key across runs for counts to accrue. Prints JSON with {sessions, span_days, ready, filed}. Only
     file the issue when `ready` is true. Span is measured from first-noticed, so a
     brand-new candidate is never ready on its first run (conservative by design).
     Unfiled candidates that go quiet for CANDIDATE_STALE_DAYS are dropped."""

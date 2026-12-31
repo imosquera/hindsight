@@ -2,12 +2,15 @@
 
 Hindsight files speckit findings into `imosquera/speckit-squads`. To recommend a
 fix that actually sticks, it has to name the **right layer** — because the copies
-that live in a project (`.claude/commands/…`, `.specify/…/.composed/…`) are
+that live in a project (`.claude/skills/speckit-*`, or `.claude/commands/…` on
+older installs, and `.specify/…/.composed/…`) are
 **generated**, and editing them is undone on the next install/regenerate. This
 reference is the mental model for that. Authoritative docs:
 <https://github.github.io/spec-kit/reference/extensions.html> (and the repo's
 `ARCHITECTURE.md`). Verify against the installed version before asserting exact
-paths — spec-kit is young and moving.
+paths — spec-kit is young and moving. Presets and scripts named below are
+examples that may not be installed: check `.specify/presets/` and
+`.specify/extensions/` first.
 
 ## The three producers of content
 
@@ -40,12 +43,14 @@ This distinction decides where a fix goes.
 
 - **Commands** (how the LLM produces them — the step-by-step instructions):
   applied at **install time**. A preset's `type: "command"` entries are
-  **registered into every detected agent dir** (`.claude/commands/`,
-  `.gemini/commands/`, etc.) in that agent's format (Markdown or TOML with the
-  right argument placeholders), and **cleaned up when the preset is removed**.
-  **This is the big one for hindsight:** a command file under `.claude/commands/…`
-  is a generated artifact. Recommending an edit *there* is wrong — it gets
-  regenerated on the next install. The fix belongs in the **preset's command
+  **registered into every detected agent dir** (`.claude/skills/speckit-*/`,
+  `.gemini/commands/`, etc.; older Claude installs use `.claude/commands/`) in
+  that agent's format (skill, Markdown or TOML with the right argument
+  placeholders), and **cleaned up when the preset is removed**.
+  **This is the big one for hindsight:** a registered copy
+  (`.claude/skills/speckit-*/SKILL.md` or `.claude/commands/…`) is a generated
+  artifact. Recommending an edit *there* is wrong — it gets regenerated on the
+  next install. The fix belongs in the **preset's command
   source** and/or its **composition entry**.
 
 ## Composition strategies (priority + strategy = final text)
@@ -78,22 +83,22 @@ Priority controls who wins a `replace` collision (lowest number wins entirely).
 ## Diagnosing the failure classes hindsight actually sees
 
 - **"The lite/minimal preset didn't govern `/speckit-plan`"** (a composition
-  gap): the composed command in `.claude/commands/…` (or the preset's
-  `.composed/`) was generated from the wrong/partial set of layers — e.g. the
+  gap): the registered copy (or the preset's `.composed/`) was generated from the wrong/partial set of layers — e.g. the
   plan layer of `spec-minimal` was never stacked in, so its pre/post-flight
   scripts and a mandatory section are missing. **Fix = the preset's `provides`
   composition for that command, then re-install/regenerate.** Not the copy.
 - **A gate/verifier rejects legitimate files** (e.g. `verify-minimal-tree.sh`
   failing on a `checklists/` dir): the fix is in the **preset's script**
   (composed via `replace`/`wrap`), or its allowlist config — not the feature dir.
-- **A constitution-audit quote/section bug**: the audit is a preset-provided
-  script under `.specify/presets/constitution-audit/scripts/…`; fix it there.
+- **A constitution-audit quote/section bug**: if the `constitution-audit` preset
+  is installed, the audit is its script under
+  `.specify/presets/constitution-audit/scripts/…`; fix it there.
 - **Stale composition after `/reload-skills`**: the registered copy drifted from
   the source. Re-derive from the preset source; don't hand-patch the copy.
 
-Rule of thumb: if the file lives in `.claude/commands/`, `.gemini/commands/`, or
-a `.composed/` dir, it is **output**. Trace it back to the preset/extension that
-produced it and recommend the change there, plus the composition strategy if the
+Rule of thumb: if the file lives in `.claude/skills/speckit-*`,
+`.claude/commands/`, `.gemini/commands/`, or a `.composed/` dir, it is
+**output**. Trace it back to the preset/extension that produced it and recommend the change there, plus the composition strategy if the
 behavior comes from stacking.
 
 ## CLI worth naming in a recommendation
