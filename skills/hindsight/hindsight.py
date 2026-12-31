@@ -86,43 +86,91 @@ def _watermark_key():
     return str(_repo_root())
 
 def _encode(path):
-    # Claude Code encodes a project dir by replacing "/" and "." with "-".
-    return str(path).replace("/", "-").replace(".", "-")
+    # Claude Code names a project dir by replacing every non-alphanumeric with "-".
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
 
 def _memory_path():
     return Path.home() / ".claude" / "projects" / _encode(_repo_root()) / "memory" / "MEMORY.md"
 
 def _project_dirs():
-    """This repo's transcript dirs: the main project dir + its <repo>.worktrees/*
-    dirs (encoded as <enc>-worktrees-*). Scoping here — rather than all of
-    ~/.claude/projects — keeps other projects' learnings out of this memory."""
+    """This repo's transcript dirs: the main project dir plus its worktrees',
+    both sibling <repo>.worktrees/* (encoded <enc>-worktrees-*) and
+    <repo>/.claude/worktrees/* (encoded <enc>--claude-worktrees-*). Scoping here,
+    rather than all of ~/.claude/projects, keeps other projects' learnings out of
+    this memory. Raises OSError if the projects dir can't be listed."""
     proj = Path.home() / ".claude" / "projects"
     enc = _encode(_repo_root())
-    dirs = [proj / enc] + sorted(proj.glob(f"{enc}-worktrees-*"))
-    return [d for d in dirs if d.exists()]
+    try:
+        names = os.listdir(proj)
+    except FileNotFoundError:
+        return []
+    worktrees = (f"{enc}-worktrees-", f"{enc}--claude-worktrees-")
+    return [proj / enc] + sorted(proj / n for n in names if n.startswith(worktrees))
+
+def _transcripts(dirs, onerror):
+    """Yield (path, mtime) for each transcript under `dirs`, minus subagent logs
+    (low-signal noise that inflates counts). OSErrors go to `onerror`, except for
+    anything that simply isn't there (e.g. deleted while we were listing)."""
+    def report(e):
+        if not isinstance(e, (FileNotFoundError, NotADirectoryError)):
+            onerror(e)
+    for d in dirs:
+        for root, subdirs, files in os.walk(d, onerror=report):
+            subdirs[:] = [s for s in subdirs if s != "subagents"]
+            for name in files:
+                if name.endswith(".jsonl"):
+                    path = os.path.join(root, name)
+                    try:
+                        mtime = os.stat(path).st_mtime
+                    except OSError as e:
+                        report(e)
+                    else:
+                        yield path, mtime
 
 def cmd_new_transcripts(days=None):
     """Transcript paths for THIS project (main + worktrees) modified since the
-    last scan. First run (no watermark) is bounded to the last `days` (7).
-    Subagent logs are excluded — they're low-signal noise that inflates counts."""
-    dirs = _project_dirs()
-    if not dirs:
-        return
-    days = int(days or DEFAULT_FIRST_RUN_DAYS)
-    floor = int(time.time()) - days * 86400            # HARD cap: never look back > `days`
-    st = _state()
+    last scan, never looking back more than `days` (DEFAULT_FIRST_RUN_DAYS). If
+    that window leaves out unscanned transcripts, stderr says how many.
+
+    Records this scan's start time as pending for commit-scan. If the listing
+    fails, exits 1 with nothing pending, so the watermark can't move past
+    transcripts we never saw."""
+    start = int(time.time())                    # before listing: later writes are the next scan's
+    days = days or DEFAULT_FIRST_RUN_DAYS
+    floor = start - days * 86400
+    key = _watermark_key()
+    with _state_update() as st:
+        st.setdefault("pending_scans", {}).pop(key, None)   # left by a run that never committed
     # Per-repo watermark: the nightly cross-project run scans several repos in
     # sequence, so a single shared watermark would let the first repo's fresh
-    # commit-scan mask older transcripts in every repo scanned after it. Fall
-    # back to the legacy global `last_scan` for state files written before this.
-    prev = st.get("scans", {}).get(_watermark_key(), st.get("last_scan", 0))
-    since = max(prev, floor)                            # ...but also skip already-scanned sessions
-    # Local datetime string, not "@epoch": BSD find (what launchd's minimal env
-    # gets via /usr/bin/find) rejects @epoch; a date string works on BSD and GNU.
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))
-    cmd = ["find", *map(str, dirs), "-name", "*.jsonl",
-           "-not", "-path", "*/subagents/*", "-newermt", stamp]
-    sys.stdout.write(subprocess.run(cmd, capture_output=True, text=True).stdout)
+    # commit-scan mask older transcripts in every repo scanned after it.
+    prev = st.get("scans", {}).get(key, 0)
+    if prev > start:
+        print("warning: this repo's last scan time is in the future (was the clock wrong?); "
+              f"ignoring it and looking back {days} days", file=sys.stderr)
+        prev = 0
+    errors, new, skipped = [], [], 0
+    try:
+        for path, mtime in _transcripts(_project_dirs(), errors.append):
+            if mtime >= max(prev, floor):
+                new.append(path)
+            elif prev and mtime >= prev:
+                skipped += 1
+    except OSError as e:
+        errors.append(e)
+    if errors:
+        for e in errors:
+            print(f"error: could not list transcripts: {e}", file=sys.stderr)
+        sys.exit(1)
+    if skipped:
+        need = (start - prev) // 86400 + 1
+        print(f"warning: {skipped} unscanned transcript(s) are older than the {days}-day window and were "
+              f"left out; run `new-transcripts {need}` before commit-scan to include them", file=sys.stderr)
+    for path in new:
+        print(path)
+    sys.stdout.flush()
+    with _state_update() as st:
+        st.setdefault("pending_scans", {})[key] = start
 
 def cmd_memory_path():
     """MAIN repo's MEMORY.md, even from a linked worktree (a worktree's own
@@ -256,12 +304,20 @@ def cmd_memory_titles(mem=None):
         print(t)
 
 def cmd_commit_scan():
-    """Roll THIS repo's watermark to now — only after a successful scan, so a
-    crash mid-scan re-reads rather than silently skipping sessions. The
+    """Roll THIS repo's watermark to the START of the scan new-transcripts
+    recorded, so a session written to during the run is picked up next time. Call
+    it only after a successful scan: a crash then re-reads rather than skips. The
     watermark is namespaced by repo root so a cross-project batch run doesn't
     let one repo's roll skip transcripts in the repos scanned after it."""
+    key = _watermark_key()
     with _state_update() as st:
-        st.setdefault("scans", {})[_watermark_key()] = int(time.time())
+        start = st.get("pending_scans", {}).pop(key, None)
+        if start is None:
+            print(json.dumps({"error": "no pending scan for this repo; run new-transcripts first"}))
+            sys.exit(1)                         # leaves state.json untouched
+        scans = st.setdefault("scans", {})
+        prev = scans.get(key, 0)
+        scans[key] = start if prev > time.time() else max(start, prev)  # future = bad clock
     print(json.dumps(st))
 
 def _split_entries(region):
@@ -378,44 +434,59 @@ def cmd_gh_issue(title, body_file=None, repo=None, yes=False):
 
 def _cwd_of(transcript):
     """First `cwd` recorded in a transcript — recovers a project's real path from
-    its lossy-encoded ~/.claude/projects dir name."""
-    try:
-        with open(transcript) as f:
-            for line in f:
-                cwd = json.loads(line).get("cwd")
-                if cwd:
-                    return cwd
-    except Exception:
-        pass
+    its lossy-encoded ~/.claude/projects dir name. None if there isn't one."""
+    with open(transcript, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+            except (ValueError, RecursionError):    # e.g. a half-written line
+                continue
+            cwd = rec.get("cwd") if isinstance(rec, dict) else None
+            if cwd and isinstance(cwd, str):
+                return cwd
     return None
 
+def _root_of(cwd):
+    """Main-repo root for a session's cwd, or None. A deleted worktree's sessions
+    still belong to its repo, so fall back to the path before the worktree part."""
+    if not os.path.isdir(cwd):
+        cwd = re.split(r"/\.claude/worktrees/|\.worktrees/", cwd)[0]
+        if not os.path.isdir(cwd):
+            return None
+    rc = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"],
+                        capture_output=True, text=True)
+    if rc.returncode != 0:
+        return None
+    return str((Path(cwd) / rc.stdout.strip()).resolve().parent)
+
 def cmd_list_projects(days=None):
-    """Distinct git-repo roots with transcript activity in the last `days` (7),
-    across ALL projects under ~/.claude/projects. For the nightly cross-project
-    run: the driver cds into each root and runs the normal per-project flow, so
-    each repo's memory/report/issues stay scoped. One root per line."""
+    """Distinct git-repo roots with transcript activity in the last `days`
+    (DEFAULT_FIRST_RUN_DAYS) or since that repo's own last scan, across ALL
+    projects under ~/.claude/projects. For the nightly cross-project run: the
+    driver cds into each root and runs the normal per-project flow, so each
+    repo's memory/report/issues stay scoped. One root per line."""
     proj = Path.home() / ".claude" / "projects"
     if not proj.exists():
         return
-    days = int(days or DEFAULT_FIRST_RUN_DAYS)
-    floor = int(time.time()) - days * 86400
-    roots, seen = [], set()
-    for t in proj.glob("*/**/*.jsonl"):
-        if "/subagents/" in str(t) or t.stat().st_mtime < floor:
+    floor = int(time.time()) - (days or DEFAULT_FIRST_RUN_DAYS) * 86400
+    scans = {k: v for k, v in _state().get("scans", {}).items() if v}
+    oldest = min([floor, *scans.values()])      # before this, no repo can want it: don't open it
+    by_cwd, roots = {}, {}                      # roots: a dict used as an ordered set
+    warn = lambda e: print(f"warning: skipped while listing projects: {e}", file=sys.stderr)
+    for t, mtime in _transcripts(proj.iterdir(), warn):
+        if mtime < oldest:
             continue
-        cwd = _cwd_of(t)
-        if not cwd or not Path(cwd).exists():
+        try:
+            cwd = _cwd_of(t)
+        except OSError as e:
+            warn(e); continue
+        if not cwd:
             continue
-        rc = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"],
-                            capture_output=True, text=True)
-        if rc.returncode != 0:
-            continue
-        common = Path(rc.stdout.strip())
-        if not common.is_absolute():
-            common = Path(cwd) / common
-        root = str(common.resolve().parent)
-        if root not in seen:
-            seen.add(root); roots.append(root)
+        if cwd not in by_cwd:
+            by_cwd[cwd] = _root_of(cwd)
+        root = by_cwd[cwd]
+        if root and mtime >= min(floor, scans.get(root, floor)):
+            roots[root] = True
     for r in roots:
         print(r)
 
@@ -428,6 +499,7 @@ def selfcheck():
     wk = _watermark_key()
     t1 = _state().get("scans", {}).get(wk)
     assert t1, "watermark not set"
+    cmd_new_transcripts(days=1)
     cmd_commit_scan()
     assert _state()["scans"][wk] >= t1, "watermark went backwards"
     # prune: archive oldest, keep newest + curated pointers untouched
