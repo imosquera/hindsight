@@ -12,8 +12,9 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("HINDSIGHT_HOME", Path.home() / ".claude" / "skill-learnings"))
 STATE = HOME / "state.json"
-# Reports live in the agent-os entries dir; state/archive stay under HOME.
-REPORT_DIR = Path(os.environ.get("HINDSIGHT_REPORT_DIR", Path.home() / "Code" / "agent-os" / "entries"))
+# Reports quote private transcripts, so the default stays outside any repo checkout.
+# `or`: an empty override would otherwise mean the cwd, i.e. the repo being scanned.
+REPORT_DIR = Path(os.environ.get("HINDSIGHT_REPORT_DIR") or HOME / "reports")
 DEFAULT_FIRST_RUN_DAYS = 3  # first run has no watermark; don't drown in months of history
 # Suggesting a new skill OR a skill change is cheap to over-do and annoying to
 # get wrong, so both Potential Skills and Skill Improvements must recur across
@@ -166,11 +167,20 @@ def cmd_candidate(key, sessions=(), filed=False):
                       "ready": ready, "needs": {"sessions": MIN_CANDIDATE_SESSIONS,
                                                 "span_days": MIN_CANDIDATE_SPAN_DAYS}}))
 
+def _report_date(s):
+    """The date becomes part of a filename: exactly YYYY-MM-DD, and a real day.
+    strptime alone would also take 2026-1-5."""
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", s):
+        raise ValueError(s)
+    time.strptime(s, "%Y-%m-%d")
+    return s
+_report_date.__name__ = "YYYY-MM-DD date"       # argparse puts this in its error message
+
 def cmd_report_path(date=None):
-    """Where today's report goes: <REPORT_DIR>/report-<date>.md. Ensures the dir
-    exists so the model can just Write to the printed path. Pass a date string to
-    override (else caller stamps the date)."""
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    """Where a day's report goes: <REPORT_DIR>/report-<date>.md, or just the dir
+    without a date. Creates the dir (owner-only) if missing, so the model can
+    just Write to the printed path."""
+    REPORT_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     print(REPORT_DIR / f"report-{date}.md" if date else REPORT_DIR)
 
 def _entry_titles(path):
@@ -475,7 +485,7 @@ def main(argv=None):
     cmd("list-projects", cmd_list_projects).add_argument("days", nargs="?", type=_positive_int)
     cmd("memory-path", cmd_memory_path)
     cmd("memory-titles", cmd_memory_titles)
-    cmd("report-path", cmd_report_path).add_argument("date", nargs="?")
+    cmd("report-path", cmd_report_path).add_argument("date", nargs="?", type=_report_date)
     c = cmd("gh-issue", cmd_gh_issue)
     c.add_argument("--title", required=True, type=_nonempty)
     c.add_argument("--body-file", help="path, or - for stdin (default)")
