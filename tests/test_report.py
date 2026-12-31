@@ -34,7 +34,7 @@ class ReportPathTest(unittest.TestCase):
                         self.home / "a" / "b")
 
     def test_empty_override_is_not_cwd(self):
-        self.assert_dir(self.run_script("2026-01-05", HINDSIGHT_REPORT_DIR=""),
+        self.assert_dir(self.run_script("2026-01-05", HINDSIGHT_REPORT_DIR="", HINDSIGHT_HOME=""),
                         self.home / ".claude" / "skill-learnings" / "reports")
 
     def test_no_date_prints_dir(self):

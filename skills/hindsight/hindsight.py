@@ -10,7 +10,7 @@ artifact and MEMORY.md is the durable store, so there's nothing to track here.
 import argparse, contextlib, fcntl, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
-HOME = Path(os.environ.get("HINDSIGHT_HOME", Path.home() / ".claude" / "skill-learnings"))
+HOME = Path(os.environ.get("HINDSIGHT_HOME") or Path.home() / ".claude" / "skill-learnings")
 STATE = HOME / "state.json"
 # Reports quote private transcripts, so the default stays outside any repo checkout.
 # `or`: an empty override would otherwise mean the cwd, i.e. the repo being scanned.
