@@ -458,6 +458,12 @@ def _positive_int(s):
     return n
 _positive_int.__name__ = "positive integer"     # argparse puts this in its error message
 
+def _nonempty(s):
+    if not s.strip():
+        raise ValueError(s)
+    return s
+_nonempty.__name__ = "non-empty value"
+
 def main(argv=None):
     p = _Parser(prog="hindsight.py", allow_abbrev=False)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -471,12 +477,12 @@ def main(argv=None):
     cmd("memory-titles", cmd_memory_titles)
     cmd("report-path", cmd_report_path).add_argument("date", nargs="?")
     c = cmd("gh-issue", cmd_gh_issue)
-    c.add_argument("--title", required=True)
+    c.add_argument("--title", required=True, type=_nonempty)
     c.add_argument("--body-file", help="path, or - for stdin (default)")
     c.add_argument("--repo", help="owner/name; default is cwd's remote")
     c.add_argument("--yes", action="store_true", help="actually file it; without this it's a preview")
     c = cmd("candidate", cmd_candidate)
-    c.add_argument("--key", required=True)
+    c.add_argument("--key", required=True, type=_nonempty)
     c.add_argument("--session", dest="sessions", action="append", default=[])
     c.add_argument("--filed", action="store_true")
     cmd("prune", cmd_prune).add_argument("cap", nargs="?", type=_positive_int)
@@ -484,7 +490,11 @@ def main(argv=None):
     cmd("selfcheck", selfcheck)
     args = vars(p.parse_args(argv))
     args.pop("cmd")
-    args.pop("fn")(**args)
+    try:
+        args.pop("fn")(**args)
+    except OSError as e:                        # unwritable dir, full disk, ...
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

@@ -1,5 +1,5 @@
 """State durability and argument handling. Run: python3 -m unittest discover tests"""
-import contextlib, io, json, multiprocessing, os, sys, tempfile, unittest
+import contextlib, io, json, multiprocessing, os, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -9,6 +9,10 @@ import hindsight as h
 
 def _bump(home, i):
     h.HOME, h.STATE = Path(home), Path(home) / "state.json"
+    read = h._state
+    def slow_read():                            # widen the read-write window the lock must cover
+        st = read(); time.sleep(0.05); return st
+    h._state = slow_read
     with contextlib.redirect_stdout(io.StringIO()):
         h.cmd_candidate("k", [f"s{i}"])
 
@@ -47,13 +51,22 @@ class StateTest(unittest.TestCase):
 
 class ArgsTest(unittest.TestCase):
     def test_bad_args_print_json_error(self):
-        for argv in (["candidate", "--key"], ["gh-issue", "--title"], ["new-transcripts", "abc"],
+        for argv in (["candidate", "--key"], ["gh-issue", "--title"], ["gh-issue", "--title", " "],
+                     ["candidate", "--key", ""], ["new-transcripts", "abc"],
                      ["prune", "-1"], ["list-projects", "0"], ["nope"], []):
             with self.subTest(argv), contextlib.redirect_stdout(io.StringIO()) as out:
                 with self.assertRaises(SystemExit) as e:
                     h.main(argv)
                 self.assertEqual(e.exception.code, 2)
                 self.assertIn("error", json.loads(out.getvalue()))
+
+    def test_os_error_is_json(self):
+        with tempfile.NamedTemporaryFile() as f, mock.patch.object(h, "HOME", Path(f.name)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SystemExit) as e:
+                h.main(["candidate", "--key", "k"])
+        self.assertEqual(e.exception.code, 1)
+        self.assertIn("error", json.loads(out.getvalue()))
 
 
 if __name__ == "__main__":
