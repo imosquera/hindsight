@@ -7,7 +7,7 @@ transcripts are new?" and rolls the watermark.
 ponytail: two ops + a watermark file. No ledger, no DB — the report is the
 artifact and MEMORY.md is the durable store, so there's nothing to track here.
 """
-import json, os, shutil, subprocess, sys, time
+import argparse, contextlib, fcntl, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HOME = Path(os.environ.get("HINDSIGHT_HOME", Path.home() / ".claude" / "skill-learnings"))
@@ -25,8 +25,48 @@ CANDIDATE_STALE_DAYS = 45    # drop unfiled candidates that stop recurring
 MARK_START, MARK_END = "<!-- hindsight:start -->", "<!-- hindsight:end -->"
 CAP_BYTES = 6144            # MEMORY.md loads every session; keep it ~1.5k tokens
 
+def _write_atomic(path, text):
+    """Write via a temp file + rename, so a crash or full disk mid-write leaves
+    the old content intact. Resolves symlinks so the link itself survives."""
+    path = Path(path).resolve()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text); f.flush(); os.fsync(f.fileno())
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
 def _state():
-    return json.loads(STATE.read_text()) if STATE.exists() else {}
+    """Parsed state.json; {} if missing. An unparseable file is set aside and
+    treated as empty, so one bad write can't break every later run."""
+    try:
+        st = json.loads(STATE.read_text(encoding="utf-8"))
+        if isinstance(st, dict):
+            return st
+    except FileNotFoundError:
+        return {}
+    except ValueError:                          # JSONDecodeError, UnicodeDecodeError
+        pass
+    bad = STATE.with_name("state.json.corrupt")
+    shutil.copyfile(STATE, bad)
+    print(f"warning: {STATE} is unreadable; treating it as empty (copy kept at {bad})", file=sys.stderr)
+    return {}
+
+@contextlib.contextmanager
+def _state_update():
+    """Locked read-modify-write of state.json: yields the dict, saves it on clean
+    exit. The lock keeps a nightly and a manual run from dropping each other's
+    updates. Not reentrant."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HOME / "state.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)        # released when the file closes
+        st = _state()
+        yield st
+        _write_atomic(STATE, json.dumps(st, indent=2))
 
 def _repo_root():
     """Canonical main-repo root, even from a linked worktree; cwd if not a repo.
@@ -88,7 +128,7 @@ def cmd_memory_path():
     memory dir is throwaway; writing there fragments learnings)."""
     print(_memory_path())
 
-def cmd_candidate(argv):
+def cmd_candidate(key, sessions=(), filed=False):
     """Longevity gate for the two *suggestion* categories — **Potential Skills**
     (propose a NEW skill) and **Skill Improvements** (change an existing skill).
     Both are cheap to over-suggest and annoying to get wrong, so neither earns a
@@ -108,32 +148,20 @@ def cmd_candidate(argv):
     file the issue when `ready` is true. Span is measured from first-noticed, so a
     brand-new candidate is never ready on its first run (conservative by design).
     Unfiled candidates that go quiet for CANDIDATE_STALE_DAYS are dropped."""
-    key = None; sessions = []; filed = False
-    i = 0
-    while i < len(argv):
-        if argv[i] == "--key": key = argv[i + 1]; i += 2
-        elif argv[i] == "--session": sessions.append(argv[i + 1]); i += 2
-        elif argv[i] == "--filed": filed = True; i += 1
-        else: sys.exit(f"candidate: unknown arg {argv[i]}")
-    if not key:
-        sys.exit("candidate: --key is required")
-    HOME.mkdir(parents=True, exist_ok=True)
-    st = _state(); cands = st.setdefault("skill_candidates", {})
     now = int(time.time())
-    for k in list(cands):                       # forget candidates that fizzled out
-        if not cands[k].get("filed") and now - cands[k].get("last_seen", now) > CANDIDATE_STALE_DAYS * 86400:
-            del cands[k]
-    c = cands.setdefault(key, {"first_seen": now, "last_seen": now, "sessions": [], "filed": False})
-    if filed:
-        c["filed"] = True
-    else:
-        for s in sessions:
-            if s not in c["sessions"]:
-                c["sessions"].append(s)
-        c["last_seen"] = now
+    with _state_update() as st:
+        cands = st.setdefault("skill_candidates", {})
+        for k in list(cands):                   # forget candidates that fizzled out
+            if not cands[k].get("filed") and now - cands[k].get("last_seen", now) > CANDIDATE_STALE_DAYS * 86400:
+                del cands[k]
+        c = cands.setdefault(key, {"first_seen": now, "last_seen": now, "sessions": [], "filed": False})
+        if filed:
+            c["filed"] = True
+        else:
+            c["sessions"] += [x for x in dict.fromkeys(sessions) if x not in c["sessions"]]
+            c["last_seen"] = now
     n = len(c["sessions"]); span = (now - c["first_seen"]) // 86400
     ready = (not c["filed"]) and n >= MIN_CANDIDATE_SESSIONS and span >= MIN_CANDIDATE_SPAN_DAYS
-    STATE.write_text(json.dumps(st, indent=2))
     print(json.dumps({"key": key, "sessions": n, "span_days": span, "filed": c["filed"],
                       "ready": ready, "needs": {"sessions": MIN_CANDIDATE_SESSIONS,
                                                 "span_days": MIN_CANDIDATE_SPAN_DAYS}}))
@@ -148,7 +176,6 @@ def cmd_report_path(date=None):
 def _entry_titles(path):
     """Entry title lines (the `**...**` headers) in a MEMORY-style file, with the
     leading date stripped so dedup keys on the SUBSTANCE, not the day it landed."""
-    import re
     out = []
     if not Path(path).exists():
         return out
@@ -175,9 +202,8 @@ def cmd_commit_scan():
     crash mid-scan re-reads rather than silently skipping sessions. The
     watermark is namespaced by repo root so a cross-project batch run doesn't
     let one repo's roll skip transcripts in the repos scanned after it."""
-    HOME.mkdir(parents=True, exist_ok=True)
-    st = _state(); st.setdefault("scans", {})[_watermark_key()] = int(time.time())
-    STATE.write_text(json.dumps(st, indent=2))
+    with _state_update() as st:
+        st.setdefault("scans", {})[_watermark_key()] = int(time.time())
     print(json.dumps(st))
 
 def _split_entries(region):
@@ -217,8 +243,8 @@ def cmd_prune(cap=None, mem=None):
     if archived:
         arch = mem.parent / "MEMORY.archive.md"
         prev = arch.read_text() if arch.exists() else "# Archived learnings (pruned from MEMORY.md)\n"
-        arch.write_text(prev.rstrip() + "\n\n" + "\n\n".join(archived) + "\n")
-        mem.write_text(_rebuild(head, blocks, tail))
+        _write_atomic(arch, prev.rstrip() + "\n\n" + "\n\n".join(archived) + "\n")
+        _write_atomic(mem, _rebuild(head, blocks, tail))
     print(json.dumps({"archived": len(archived), "kept": len(blocks),
                       "bytes": len(_rebuild(head, blocks, tail).encode()), "cap": cap}))
 
@@ -250,7 +276,7 @@ def _existing_issue(title, repo=None):
             return it["number"]
     return None
 
-def cmd_gh_issue(argv):
+def cmd_gh_issue(title, body_file=None, repo=None, yes=False):
     """Create (or reuse) a GitHub issue for a hindsight finding. Deterministic
     given title+body+repo: dedups by exact title so re-runs never double-file.
     Body comes from --body-file (path, or '-' for stdin). Prints JSON with the
@@ -263,17 +289,6 @@ def cmd_gh_issue(argv):
     Fails soft: if gh is missing/unauthed or there's no remote, prints
     {"error": ...} with rc=0-ish semantics so an unattended run logs and moves on
     rather than aborting the whole scan."""
-    title = repo = body_file = None
-    yes = False
-    i = 0
-    while i < len(argv):
-        if argv[i] == "--yes": yes = True; i += 1
-        elif argv[i] == "--title": title = argv[i + 1]; i += 2
-        elif argv[i] == "--body-file": body_file = argv[i + 1]; i += 2
-        elif argv[i] == "--repo": repo = argv[i + 1]; i += 2
-        else: sys.exit(f"gh-issue: unknown arg {argv[i]}")
-    if not title:
-        sys.exit("gh-issue: --title is required")
     body = sys.stdin.read() if (body_file in (None, "-")) else Path(body_file).read_text()
 
     if not shutil.which("gh"):
@@ -354,7 +369,6 @@ def cmd_list_projects(days=None):
         print(r)
 
 def selfcheck():
-    import tempfile
     d = tempfile.mkdtemp()
     global HOME, STATE
     HOME = Path(d); STATE = HOME / "state.json"
@@ -388,23 +402,23 @@ def selfcheck():
     assert "t1" in titles, "kept entry title not surfaced"
     assert titles == [t.lower() for t in titles], "titles not lowercased"
     # candidate longevity gate (Potential Skills + Skill Improvements)
-    cmd_candidate(["--key", "demo-skill", "--session", "s1"])
+    cmd_candidate("demo-skill", ["s1"])
     assert _state()["skill_candidates"]["demo-skill"]["sessions"] == ["s1"]
-    cmd_candidate(["--key", "demo-skill", "--session", "s1", "--session", "s2"])
+    cmd_candidate("demo-skill", ["s1", "s2"])
     st = _state(); assert st["skill_candidates"]["demo-skill"]["sessions"] == ["s1", "s2"], "session dedup"
     # not ready yet: only 2 sessions, span 0
     st["skill_candidates"]["demo-skill"]["first_seen"] -= (MIN_CANDIDATE_SPAN_DAYS + 1) * 86400
     STATE.write_text(json.dumps(st))
-    import io, contextlib
+    import io
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        cmd_candidate(["--key", "demo-skill", "--session", "s3"])   # now 3 sessions + aged span
+        cmd_candidate("demo-skill", ["s3"])   # now 3 sessions + aged span
     assert json.loads(buf.getvalue())["ready"] is True, "candidate should be ready after sessions+span"
     with contextlib.redirect_stdout(io.StringIO()):
-        cmd_candidate(["--key", "demo-skill", "--filed"])
+        cmd_candidate("demo-skill", filed=True)
     buf2 = io.StringIO()
     with contextlib.redirect_stdout(buf2):
-        cmd_candidate(["--key", "demo-skill", "--session", "s4"])
+        cmd_candidate("demo-skill", ["s4"])
     assert json.loads(buf2.getvalue())["ready"] is False, "filed candidate must not re-ready"
     # approval gate: gh-issue without --yes must never issue a write call
     global _gh
@@ -420,33 +434,57 @@ def selfcheck():
     try:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            cmd_gh_issue(["--title", "t", "--body-file", str(body)])
+            cmd_gh_issue("t", str(body))
         assert json.loads(buf.getvalue())["draft"] is True, "no --yes should be a draft"
         assert not [c for c in calls if c[1] in ("create",)], "wrote to GitHub without --yes"
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            cmd_gh_issue(["--title", "t", "--body-file", str(body), "--yes"])
+            cmd_gh_issue("t", str(body), yes=True)
         assert json.loads(buf.getvalue())["number"] == 7, "--yes should file"
     finally:
         _gh, shutil.which = real_gh, real_which
     print("selfcheck ok")
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        """Bad arguments get a JSON error like every other failure, plus rc 2."""
+        print(json.dumps({"error": f"{self.prog}: {message}"}))
+        sys.exit(2)
+
+def _positive_int(s):
+    n = int(s)
+    if n < 1:
+        raise ValueError(s)
+    return n
+_positive_int.__name__ = "positive integer"     # argparse puts this in its error message
+
+def main(argv=None):
+    p = _Parser(prog="hindsight.py", allow_abbrev=False)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    def cmd(name, fn):
+        c = sub.add_parser(name, allow_abbrev=False)
+        c.set_defaults(fn=fn)
+        return c
+    cmd("new-transcripts", cmd_new_transcripts).add_argument("days", nargs="?", type=_positive_int)
+    cmd("list-projects", cmd_list_projects).add_argument("days", nargs="?", type=_positive_int)
+    cmd("memory-path", cmd_memory_path)
+    cmd("memory-titles", cmd_memory_titles)
+    cmd("report-path", cmd_report_path).add_argument("date", nargs="?")
+    c = cmd("gh-issue", cmd_gh_issue)
+    c.add_argument("--title", required=True)
+    c.add_argument("--body-file", help="path, or - for stdin (default)")
+    c.add_argument("--repo", help="owner/name; default is cwd's remote")
+    c.add_argument("--yes", action="store_true", help="actually file it; without this it's a preview")
+    c = cmd("candidate", cmd_candidate)
+    c.add_argument("--key", required=True)
+    c.add_argument("--session", dest="sessions", action="append", default=[])
+    c.add_argument("--filed", action="store_true")
+    cmd("prune", cmd_prune).add_argument("cap", nargs="?", type=_positive_int)
+    cmd("commit-scan", cmd_commit_scan)
+    cmd("selfcheck", selfcheck)
+    args = vars(p.parse_args(argv))
+    args.pop("cmd")
+    args.pop("fn")(**args)
+
 if __name__ == "__main__":
-    a = sys.argv[1:]
-    if not a:
-        sys.exit("usage: hindsight.py {new-transcripts [days]|list-projects [days]|"
-                 "memory-path|memory-titles|report-path [date]|"
-                 "gh-issue --title T [--body-file F|-] [--repo SLUG] [--yes]|"
-                 "candidate --key SLUG [--session ID]...|[--filed]|"
-                 "prune [cap_bytes]|commit-scan|selfcheck}")
-    if a[0] == "new-transcripts": cmd_new_transcripts(a[1] if len(a) > 1 else None)
-    elif a[0] == "list-projects": cmd_list_projects(a[1] if len(a) > 1 else None)
-    elif a[0] == "memory-path": cmd_memory_path()
-    elif a[0] == "memory-titles": cmd_memory_titles()
-    elif a[0] == "report-path": cmd_report_path(a[1] if len(a) > 1 else None)
-    elif a[0] == "gh-issue": cmd_gh_issue(a[1:])
-    elif a[0] == "candidate": cmd_candidate(a[1:])
-    elif a[0] == "prune": cmd_prune(a[1] if len(a) > 1 else None)
-    elif a[0] == "commit-scan": cmd_commit_scan()
-    elif a[0] == "selfcheck": selfcheck()
-    else: sys.exit(f"unknown: {a[0]}")
+    main()
